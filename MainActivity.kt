@@ -1,10 +1,8 @@
 package com.vault.app
 
-import android.content.ActivityNotFoundException
-import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
-import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -25,12 +23,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
@@ -42,11 +40,15 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.Star
@@ -54,19 +56,22 @@ import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Work
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -76,30 +81,34 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.FileProvider
+import androidx.core.content.IntentCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-val CATS = listOf("Roteiros", "Projetos", "Imagens", "Áudios", "Documentos", "Referências")
-
-fun catIcon(c: String): ImageVector = when (c) {
-    "Roteiros" -> Icons.Default.Movie
-    "Projetos" -> Icons.Default.Work
-    "Imagens" -> Icons.Default.Image
-    "Áudios" -> Icons.Default.Headphones
-    "Documentos" -> Icons.Default.Description
-    else -> Icons.Default.Bookmark
+fun iconFor(key: String): ImageVector = when (key) {
+    "movie" -> Icons.Default.Movie
+    "work" -> Icons.Default.Work
+    "image" -> Icons.Default.Image
+    "headphones" -> Icons.Default.Headphones
+    "description" -> Icons.Default.Description
+    "bookmark" -> Icons.Default.Bookmark
+    else -> Icons.Default.Folder
 }
 
 fun extIcon(e: String): ImageVector = when (e) {
-    "png", "jpg", "jpeg" -> Icons.Default.Image
-    "mp3", "wav" -> Icons.Default.MusicNote
-    "mp4" -> Icons.Default.Videocam
+    "png", "jpg", "jpeg", "webp", "gif" -> Icons.Default.Image
+    "mp3", "wav", "m4a", "ogg" -> Icons.Default.MusicNote
+    "mp4", "mkv", "webm", "3gp" -> Icons.Default.Videocam
     "zip" -> Icons.Default.Archive
     "pdf" -> Icons.Default.PictureAsPdf
     else -> Icons.Default.Description
@@ -111,46 +120,129 @@ fun fmtSize(b: Long): String = when {
     else -> String.format("%.1f MB", b / 1048576.0)
 }
 
-fun openFile(ctx: Context, vm: VaultVM, f: FileEntity) {
-    vm.touch(f)
-    try {
-        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", vm.fileOf(f))
-        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.ext) ?: "*/*"
-        val i = Intent(Intent.ACTION_VIEW)
-        i.setDataAndType(uri, mime)
-        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        ctx.startActivity(i)
-    } catch (e: ActivityNotFoundException) {
-        Toast.makeText(ctx, "Nenhum app compatível para abrir este arquivo", Toast.LENGTH_SHORT).show()
-    } catch (e: Exception) {
-        Toast.makeText(ctx, "Não foi possível abrir o arquivo", Toast.LENGTH_SHORT).show()
-    }
+class UiEnv(
+    val vm: VaultVM,
+    val cats: List<CategoryEntity>,
+    val folders: List<FolderEntity>,
+    val unlocked: Boolean,
+    val hasPin: Boolean,
+    val guard: (Boolean, () -> Unit) -> Unit,
+    val ensurePin: (() -> Unit) -> Unit,
+    val openFile: (FileEntity) -> Unit
+) {
+    private val byId = cats.associateBy { it.id }
+    fun catName(id: Long): String = byId[id]?.name ?: ""
+    fun isPriv(f: FileEntity): Boolean = f.isPrivate || (byId[f.categoryId]?.isPrivate == true)
 }
 
 class MainActivity : ComponentActivity() {
     private val vm by viewModels<VaultVM>()
+    private var leftAt = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.statusBarColor = 0xFF15171B.toInt()
-        window.navigationBarColor = 0xFF24262C.toInt()
+        window.statusBarColor = 0xFF4FB8F0.toInt()
+        window.navigationBarColor = 0xFFEAF7FF.toInt()
+        WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightNavigationBars = true
+        handleIntent(intent)
         setContent {
             VaultTheme {
                 VaultApp(vm)
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        leftAt = System.currentTimeMillis()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (leftAt > 0L && System.currentTimeMillis() - leftAt > 30_000L) vm.lock()
+    }
+
+    private fun handleIntent(i: Intent?) {
+        if (i == null) return
+        val uris = ArrayList<Uri>()
+        if (i.action == Intent.ACTION_SEND) {
+            val u = IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)
+            if (u != null) uris.add(u)
+        } else if (i.action == Intent.ACTION_SEND_MULTIPLE) {
+            val l = IntentCompat.getParcelableArrayListExtra(i, Intent.EXTRA_STREAM, Uri::class.java)
+            if (l != null) uris.addAll(l)
+        }
+        if (uris.isNotEmpty()) vm.pendingShare.value = uris
+    }
 }
 
 @Composable
 fun VaultApp(vm: VaultVM) {
-    var tab by rememberSaveable { mutableIntStateOf(0) }
-    var bCat by rememberSaveable { mutableStateOf<String?>(null) }
-    var bFolder by rememberSaveable { mutableStateOf<Long?>(null) }
+    val ctx = LocalContext.current
+    val cats by vm.categories.collectAsStateWithLifecycle()
     val folders by vm.folders.collectAsStateWithLifecycle()
-    val cat = bCat
+    val files by vm.files.collectAsStateWithLifecycle()
+    val unlocked by vm.unlocked.collectAsStateWithLifecycle()
+    val hasPin by vm.hasPin.collectAsStateWithLifecycle()
+    val share by vm.pendingShare.collectAsStateWithLifecycle()
+    val working by vm.working.collectAsStateWithLifecycle()
 
-    BackHandler(enabled = cat != null) {
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var bCat by rememberSaveable { mutableStateOf<Long?>(null) }
+    var bFolder by rememberSaveable { mutableStateOf<Long?>(null) }
+    var viewing by remember { mutableStateOf<FileEntity?>(null) }
+    var pinAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var setPinAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    LaunchedEffect(Unit) {
+        vm.toast.collect { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show() }
+    }
+
+    val guard: (Boolean, () -> Unit) -> Unit = { priv, action ->
+        if (priv && hasPin && !unlocked) {
+            pinAction = action
+        } else {
+            action()
+        }
+    }
+    val ensurePin: (() -> Unit) -> Unit = { action ->
+        if (hasPin) {
+            action()
+        } else {
+            setPinAction = action
+        }
+    }
+    val openFile: (FileEntity) -> Unit = { f ->
+        val priv = f.isPrivate || (cats.firstOrNull { it.id == f.categoryId }?.isPrivate == true)
+        guard(priv) {
+            vm.touch(f)
+            if (viewerKind(f.ext).isNotEmpty()) {
+                viewing = f
+            } else {
+                openExternal(ctx, f, vm)
+            }
+        }
+    }
+    val env = UiEnv(vm, cats, folders, unlocked, hasPin, guard, ensurePin, openFile)
+
+    LaunchedEffect(unlocked) {
+        if (!unlocked && hasPin) {
+            val c = cats.firstOrNull { it.id == bCat }
+            if (c != null && c.isPrivate) {
+                bCat = null
+                bFolder = null
+            }
+            val v = viewing
+            if (v != null && env.isPriv(v)) viewing = null
+        }
+    }
+
+    BackHandler(enabled = bCat != null) {
         val cur = folders.firstOrNull { it.id == bFolder }
         if (cur != null) {
             bFolder = cur.parentId
@@ -158,53 +250,113 @@ fun VaultApp(vm: VaultVM) {
             bCat = null
         }
     }
+    BackHandler(enabled = viewing != null) { viewing = null }
 
     val labels = listOf("Início", "Pastas", "Favoritos", "Ajustes")
     val icons = listOf(Icons.Default.Home, Icons.Default.Folder, Icons.Default.Star, Icons.Default.Settings)
 
-    Scaffold(
-        containerColor = V.Bg,
-        bottomBar = {
-            NavigationBar(containerColor = V.Card) {
-                labels.forEachIndexed { i, l ->
-                    NavigationBarItem(
-                        selected = tab == i,
-                        onClick = {
-                            tab = i
-                            bCat = null
-                            bFolder = null
-                        },
-                        icon = { Icon(icons[i], contentDescription = l) },
-                        label = { Text(l, fontSize = 11.sp) }
-                    )
+    AeroBackground {
+        val v = viewing
+        if (v != null) {
+            ViewerScreen(vm, v) { viewing = null }
+        } else {
+            Scaffold(
+                containerColor = Color.Transparent,
+                bottomBar = {
+                    NavigationBar(containerColor = Color(0xE6FFFFFF)) {
+                        labels.forEachIndexed { i, l ->
+                            NavigationBarItem(
+                                selected = tab == i,
+                                onClick = {
+                                    tab = i
+                                    bCat = null
+                                    bFolder = null
+                                },
+                                icon = { Icon(icons[i], contentDescription = l) },
+                                label = { Text(l, fontSize = 11.sp) },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = V.Blue,
+                                    selectedTextColor = V.Navy,
+                                    indicatorColor = Color(0xFFBFE9FF),
+                                    unselectedIconColor = V.NavySoft,
+                                    unselectedTextColor = V.NavySoft
+                                )
+                            )
+                        }
+                    }
+                }
+            ) { pad ->
+                Box(Modifier.padding(pad).fillMaxSize()) {
+                    val cat = bCat
+                    if (cat != null) {
+                        Browser(
+                            env = env,
+                            files = files,
+                            catId = cat,
+                            folderId = bFolder,
+                            onOpenFolder = { bFolder = it },
+                            onExit = {
+                                bCat = null
+                                bFolder = null
+                            }
+                        )
+                    } else if (tab == 0) {
+                        HomeScreen(env, files) { c ->
+                            env.guard(c.isPrivate) {
+                                bCat = c.id
+                                bFolder = null
+                            }
+                        }
+                    } else if (tab == 1) {
+                        FoldersTab(env) { c, f ->
+                            bCat = c
+                            bFolder = f
+                        }
+                    } else if (tab == 2) {
+                        FavsScreen(env, files)
+                    } else {
+                        SettingsTab(env, files)
+                    }
                 }
             }
         }
-    ) { pad ->
-        Box(Modifier.padding(pad).fillMaxSize()) {
-            if (cat != null) {
-                Browser(
-                    vm = vm,
-                    cat = cat,
-                    folderId = bFolder,
-                    onOpen = { bFolder = it },
-                    onExit = {
-                        bCat = null
-                        bFolder = null
+
+        val pa = pinAction
+        if (pa != null) {
+            PinDialog(vm, "Digite o PIN", { pinAction = null; pa() }, { pinAction = null })
+        }
+        val sa = setPinAction
+        if (sa != null) {
+            SetPinDialog(vm, { setPinAction = null; sa() }, { setPinAction = null })
+        }
+        if (share.isNotEmpty()) {
+            AlertDialog(
+                onDismissRequest = { vm.pendingShare.value = emptyList() },
+                title = { Text("Importar ${share.size} arquivo(s) para…") },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        for (c in cats) {
+                            if (unlocked || !c.isPrivate) {
+                                TextButton(onClick = { vm.importShared(c.id) }) { Text(c.name) }
+                            }
+                        }
                     }
-                )
-            } else {
-                when (tab) {
-                    0 -> Home(vm) { c ->
-                        bCat = c
-                        bFolder = null
-                    }
-                    1 -> FoldersTab(vm) { c, f ->
-                        bCat = c
-                        bFolder = f
-                    }
-                    2 -> Favs(vm)
-                    else -> SettingsTab(vm)
+                },
+                confirmButton = {
+                    TextButton(onClick = { vm.pendingShare.value = emptyList() }) { Text("Cancelar") }
+                }
+            )
+        }
+        val w = working
+        if (w != null) {
+            Box(
+                Modifier.fillMaxSize().background(Color(0x66000000)).clickable(onClick = {}),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(Modifier.glass(20.dp).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator()
+                    Spacer(Modifier.height(12.dp))
+                    Text(w, color = V.Navy)
                 }
             }
         }
@@ -212,42 +364,97 @@ fun VaultApp(vm: VaultVM) {
 }
 
 @Composable
-fun Title(t: String) {
+fun ScreenTitle(t: String) {
     Text(
         t,
-        fontSize = 22.sp,
-        fontWeight = FontWeight.Medium,
+        fontSize = 24.sp,
+        fontWeight = FontWeight.Bold,
+        color = V.Navy,
         modifier = Modifier.padding(top = 16.dp, bottom = 8.dp)
     )
 }
 
 @Composable
-fun IconBox(icon: ImageVector) {
-    Box(
-        Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)).background(V.Sec),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(icon, contentDescription = null, tint = V.Gold)
-    }
-}
-
-@Composable
-fun CatCard(c: String, n: Int, mod: Modifier, onClick: () -> Unit) {
+fun CatCard(env: UiEnv, c: CategoryEntity, count: Int, mod: Modifier, onClick: () -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    var dlg by remember { mutableIntStateOf(0) }
+    val vm = env.vm
     Column(
-        mod.clip(RoundedCornerShape(16.dp)).background(V.Card).clickable(onClick = onClick).padding(14.dp)
+        mod.glass(18.dp).clip(RoundedCornerShape(18.dp)).clickable(onClick = onClick).padding(12.dp)
     ) {
-        IconBox(catIcon(c))
-        Spacer(Modifier.height(10.dp))
-        Text(c, fontWeight = FontWeight.Medium)
-        Text("$n arquivos", color = V.Txt2, fontSize = 12.sp)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            BubbleIcon(iconFor(c.icon), 42.dp)
+            Box {
+                IconButton(onClick = { menu = true }) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "Opções", tint = V.NavySoft)
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Renomear") },
+                        onClick = { menu = false; env.guard(c.isPrivate) { dlg = 1 } }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (c.isPrivate) "Tornar pública" else "Tornar privada") },
+                        onClick = {
+                            menu = false
+                            if (c.isPrivate) {
+                                env.guard(true) { vm.setCatPrivate(c, false) }
+                            } else {
+                                env.ensurePin { vm.setCatPrivate(c, true) }
+                            }
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Excluir") },
+                        onClick = { menu = false; env.guard(c.isPrivate) { dlg = 2 } }
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                c.name,
+                color = V.Navy,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            if (c.isPrivate) {
+                Spacer(Modifier.width(4.dp))
+                Icon(Icons.Default.Lock, contentDescription = "Privada", tint = V.Blue, modifier = Modifier.height(14.dp))
+            }
+        }
+        Text(
+            if (c.isPrivate && !env.unlocked) "Privada" else "$count arquivos",
+            color = V.NavySoft,
+            fontSize = 12.sp
+        )
+    }
+    if (dlg == 1) {
+        TextDialog("Renomear categoria", c.name, { dlg = 0 }) {
+            vm.renameCategory(c, it)
+            dlg = 0
+        }
+    }
+    if (dlg == 2) {
+        AlertDialog(
+            onDismissRequest = { dlg = 0 },
+            title = { Text("Excluir categoria?") },
+            text = { Text("\"${c.name}\" e todos os arquivos e pastas dentro dela serão apagados.") },
+            confirmButton = { TextButton(onClick = { vm.deleteCategory(c); dlg = 0 }) { Text("Excluir") } },
+            dismissButton = { TextButton(onClick = { dlg = 0 }) { Text("Cancelar") } }
+        )
     }
 }
 
 @Composable
-fun Home(vm: VaultVM, onCat: (String) -> Unit) {
-    val files by vm.files.collectAsStateWithLifecycle()
+fun HomeScreen(env: UiEnv, files: List<FileEntity>, onCat: (CategoryEntity) -> Unit) {
     var q by rememberSaveable { mutableStateOf("") }
-    val recent = files.sortedByDescending { maxOf(it.lastOpened, it.importedAt) }.take(6)
+    var newCat by remember { mutableStateOf(false) }
+    val visible = if (env.unlocked) files else files.filter { !env.isPriv(it) }
+    val recent = visible.sortedByDescending { maxOf(it.lastOpened, it.importedAt) }.take(6)
 
     LazyColumn(
         Modifier.fillMaxSize().padding(horizontal = 16.dp),
@@ -256,8 +463,14 @@ fun Home(vm: VaultVM, onCat: (String) -> Unit) {
         item {
             Column {
                 Spacer(Modifier.height(16.dp))
-                Text("VAULT", color = V.Gold, fontSize = 24.sp, fontWeight = FontWeight.Medium, letterSpacing = 4.sp)
-                Text("Sua biblioteca pessoal", color = V.Txt2, fontSize = 12.sp)
+                Text(
+                    "VAULT",
+                    color = V.Navy,
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 4.sp
+                )
+                Text("Sua biblioteca pessoal", color = V.NavySoft, fontSize = 12.sp)
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
                     value = q,
@@ -266,7 +479,11 @@ fun Home(vm: VaultVM, onCat: (String) -> Unit) {
                     placeholder = { Text("Pesquisar arquivos") },
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                     singleLine = true,
-                    shape = RoundedCornerShape(14.dp)
+                    shape = RoundedCornerShape(26.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = Color(0xE6FFFFFF),
+                        unfocusedContainerColor = Color(0xB3FFFFFF)
+                    )
                 )
                 Spacer(Modifier.height(4.dp))
             }
@@ -274,76 +491,114 @@ fun Home(vm: VaultVM, onCat: (String) -> Unit) {
         if (q.isBlank()) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    CATS.chunked(2).forEach { row ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            row.forEach { c ->
-                                CatCard(c, files.count { it.category == c }, Modifier.weight(1f)) { onCat(c) }
+                    for (row in env.cats.chunked(2)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            for (c in row) {
+                                CatCard(env, c, files.count { it.categoryId == c.id }, Modifier.weight(1f)) {
+                                    onCat(c)
+                                }
                             }
+                            if (row.size == 1) Spacer(Modifier.weight(1f))
                         }
                     }
+                    GlossButton("Nova categoria", Icons.Default.Add) { newCat = true }
                 }
             }
-            item { Text("Acessados recentemente", fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 8.dp)) }
+            item {
+                Text(
+                    "Acessados recentemente",
+                    color = V.Navy,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+            }
             if (recent.isEmpty()) {
-                item { Text("Abra uma categoria e toque em Importar para começar.", color = V.Txt2, fontSize = 13.sp) }
+                item { Text("Abra uma categoria e toque em Importar para começar.", color = V.NavySoft, fontSize = 13.sp) }
             }
-            items(recent, key = { it.id }) { FileRow(vm, it) }
+            items(recent, key = { it.id }) { FileRow(env, it) }
         } else {
-            val res = files.filter { it.name.contains(q, ignoreCase = true) }
+            val res = visible.filter { it.name.contains(q, ignoreCase = true) }
             if (res.isEmpty()) {
-                item { Text("Nenhum arquivo encontrado.", color = V.Txt2) }
+                item { Text("Nenhum arquivo encontrado.", color = V.NavySoft) }
             }
-            items(res, key = { it.id }) { FileRow(vm, it) }
+            items(res, key = { it.id }) { FileRow(env, it) }
         }
         item { Spacer(Modifier.height(16.dp)) }
+    }
+
+    if (newCat) {
+        NewCategoryDialog(
+            onCreate = { name, priv ->
+                newCat = false
+                if (priv) {
+                    env.ensurePin { env.vm.createCategory(name, true) }
+                } else {
+                    env.vm.createCategory(name, false)
+                }
+            },
+            onDismiss = { newCat = false }
+        )
     }
 }
 
 @Composable
-fun TextDialog(title: String, initial: String, onDismiss: () -> Unit, onOk: (String) -> Unit) {
-    var t by remember { mutableStateOf(initial) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = { OutlinedTextField(value = t, onValueChange = { t = it }, singleLine = true) },
-        confirmButton = { TextButton(onClick = { if (t.isNotBlank()) onOk(t.trim()) }) { Text("Salvar") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } }
-    )
-}
-
-@Composable
-fun FileRow(vm: VaultVM, f: FileEntity) {
-    val ctx = LocalContext.current
+fun FileRow(env: UiEnv, f: FileEntity) {
+    val vm = env.vm
+    val locked = env.isPriv(f) && !env.unlocked && env.hasPin
     var menu by remember { mutableStateOf(false) }
     var dlg by remember { mutableIntStateOf(0) }
 
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(V.Card)
-            .clickable { openFile(ctx, vm, f) }.padding(10.dp),
+        Modifier.fillMaxWidth().glass(16.dp).clip(RoundedCornerShape(16.dp))
+            .clickable { env.openFile(f) }.padding(10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        IconBox(extIcon(f.ext))
+        BubbleIcon(if (locked) Icons.Default.Lock else extIcon(f.ext), 38.dp)
         Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f)) {
-            Text(f.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                if (locked) "Arquivo privado" else f.name,
+                color = V.Navy,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
             val e = if (f.ext.isEmpty()) "-" else f.ext.uppercase()
-            Text("$e · ${fmtSize(f.size)} · ${f.category}", color = V.Txt2, fontSize = 12.sp)
-        }
-        IconButton(onClick = { vm.toggleFav(f) }) {
-            Icon(
-                if (f.favorite) Icons.Default.Star else Icons.Default.StarBorder,
-                contentDescription = "Favorito",
-                tint = if (f.favorite) V.Gold else V.Txt2
+            Text(
+                if (locked) "Toque e digite o PIN" else "$e · ${fmtSize(f.size)} · ${env.catName(f.categoryId)}",
+                color = V.NavySoft,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
-        Box {
-            IconButton(onClick = { menu = true }) {
-                Icon(Icons.Default.MoreVert, contentDescription = "Opções", tint = V.Txt2)
+        if (!locked) {
+            IconButton(onClick = { vm.toggleFav(f) }) {
+                Icon(
+                    if (f.favorite) Icons.Default.Star else Icons.Default.StarBorder,
+                    contentDescription = "Favorito",
+                    tint = if (f.favorite) Color(0xFFF5A623) else V.NavySoft
+                )
             }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                DropdownMenuItem(text = { Text("Renomear") }, onClick = { menu = false; dlg = 1 })
-                DropdownMenuItem(text = { Text("Mover para…") }, onClick = { menu = false; dlg = 3 })
-                DropdownMenuItem(text = { Text("Excluir") }, onClick = { menu = false; dlg = 2 })
+            Box {
+                IconButton(onClick = { menu = true }) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "Opções", tint = V.NavySoft)
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("Renomear") }, onClick = { menu = false; dlg = 1 })
+                    DropdownMenuItem(text = { Text("Mover para…") }, onClick = { menu = false; dlg = 3 })
+                    DropdownMenuItem(
+                        text = { Text(if (f.isPrivate) "Remover privacidade" else "Tornar privado") },
+                        onClick = {
+                            menu = false
+                            if (f.isPrivate) {
+                                vm.setFilePrivate(f, false)
+                            } else {
+                                env.ensurePin { vm.setFilePrivate(f, true) }
+                            }
+                        }
+                    )
+                    DropdownMenuItem(text = { Text("Excluir") }, onClick = { menu = false; dlg = 2 })
+                }
             }
         }
     }
@@ -364,37 +619,30 @@ fun FileRow(vm: VaultVM, f: FileEntity) {
         )
     }
     if (dlg == 3) {
-        AlertDialog(
-            onDismissRequest = { dlg = 0 },
-            title = { Text("Mover para") },
-            text = {
-                Column {
-                    CATS.forEach { c ->
-                        TextButton(onClick = { vm.moveFile(f, c); dlg = 0 }) { Text(c) }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { dlg = 0 }) { Text("Fechar") } }
-        )
+        MoveDialog(env, { dlg = 0 }) { catId, folderId ->
+            vm.moveFile(f, catId, folderId)
+            dlg = 0
+        }
     }
 }
 
 @Composable
-fun FolderRow(vm: VaultVM, f: FolderEntity, onOpen: (Long?) -> Unit) {
+fun FolderRow(env: UiEnv, f: FolderEntity, onOpen: (Long?) -> Unit) {
+    val vm = env.vm
     var menu by remember { mutableStateOf(false) }
     var dlg by remember { mutableIntStateOf(0) }
 
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(V.Card)
+        Modifier.fillMaxWidth().glass(16.dp).clip(RoundedCornerShape(16.dp))
             .clickable { onOpen(f.id) }.padding(10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        IconBox(Icons.Default.Folder)
+        BubbleIcon(Icons.Default.Folder, 38.dp)
         Spacer(Modifier.width(10.dp))
-        Text(f.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(f.name, Modifier.weight(1f), color = V.Navy, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Box {
             IconButton(onClick = { menu = true }) {
-                Icon(Icons.Default.MoreVert, contentDescription = "Opções", tint = V.Txt2)
+                Icon(Icons.Default.MoreVert, contentDescription = "Opções", tint = V.NavySoft)
             }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(text = { Text("Renomear") }, onClick = { menu = false; dlg = 1 })
@@ -421,21 +669,28 @@ fun FolderRow(vm: VaultVM, f: FolderEntity, onOpen: (Long?) -> Unit) {
 }
 
 @Composable
-fun Browser(vm: VaultVM, cat: String, folderId: Long?, onOpen: (Long?) -> Unit, onExit: () -> Unit) {
-    val files by vm.files.collectAsStateWithLifecycle()
-    val folders by vm.folders.collectAsStateWithLifecycle()
+fun Browser(
+    env: UiEnv,
+    files: List<FileEntity>,
+    catId: Long,
+    folderId: Long?,
+    onOpenFolder: (Long?) -> Unit,
+    onExit: () -> Unit
+) {
+    val vm = env.vm
     val busy by vm.importing.collectAsStateWithLifecycle()
-    val cur = folders.firstOrNull { it.id == folderId }
+    val cur = env.folders.firstOrNull { it.id == folderId }
+    val catName = env.catName(catId)
     var sort by rememberSaveable { mutableIntStateOf(0) }
     var extF by rememberSaveable { mutableStateOf("") }
     var newDlg by remember { mutableStateOf(false) }
     var sortMenu by remember { mutableStateOf(false) }
 
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (uris.isNotEmpty()) vm.importFiles(uris, cat, folderId)
+        if (uris.isNotEmpty()) vm.importFiles(uris, catId, folderId)
     }
 
-    val here = files.filter { it.category == cat && it.folderId == folderId }
+    val here = files.filter { it.categoryId == catId && it.folderId == folderId }
     val exts = here.map { it.ext }.filter { it.isNotEmpty() }.distinct().sorted()
     val filtered = here.filter { extF.isEmpty() || it.ext == extF }
     val shown = when (sort) {
@@ -443,23 +698,34 @@ fun Browser(vm: VaultVM, cat: String, folderId: Long?, onOpen: (Long?) -> Unit, 
         1 -> filtered.sortedByDescending { it.importedAt }
         else -> filtered.sortedByDescending { it.size }
     }
-    val subs = folders.filter { it.category == cat && it.parentId == folderId }.sortedBy { it.name.lowercase() }
+    val subs = env.folders.filter { it.categoryId == catId && it.parentId == folderId }
+        .sortedBy { it.name.lowercase() }
 
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { if (cur != null) onOpen(cur.parentId) else onExit() }) {
-                Icon(Icons.Default.ArrowBack, contentDescription = "Voltar")
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = { if (cur != null) onOpenFolder(cur.parentId) else onExit() }) {
+                Icon(Icons.Default.ArrowBack, contentDescription = "Voltar", tint = V.Navy)
             }
             Column(Modifier.weight(1f)) {
-                Text(cur?.name ?: cat, fontSize = 20.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (cur != null) Text(cat, color = V.Txt2, fontSize = 12.sp)
+                Text(
+                    cur?.name ?: catName,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = V.Navy,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (cur != null) Text(catName, color = V.NavySoft, fontSize = 12.sp)
             }
             IconButton(onClick = { newDlg = true }) {
-                Icon(Icons.Default.CreateNewFolder, contentDescription = "Nova pasta")
+                Icon(Icons.Default.CreateNewFolder, contentDescription = "Nova pasta", tint = V.Blue)
             }
             Box {
                 IconButton(onClick = { sortMenu = true }) {
-                    Icon(Icons.Default.Sort, contentDescription = "Ordenar")
+                    Icon(Icons.Default.Sort, contentDescription = "Ordenar", tint = V.Blue)
                 }
                 DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
                     listOf("Nome", "Data", "Tamanho").forEachIndexed { i, l ->
@@ -477,7 +743,7 @@ fun Browser(vm: VaultVM, cat: String, folderId: Long?, onOpen: (Long?) -> Unit, 
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 FilterChip(selected = extF.isEmpty(), onClick = { extF = "" }, label = { Text("Todos") })
-                exts.forEach { e ->
+                for (e in exts) {
                     FilterChip(
                         selected = extF == e,
                         onClick = { extF = if (extF == e) "" else e },
@@ -492,53 +758,54 @@ fun Browser(vm: VaultVM, cat: String, folderId: Long?, onOpen: (Long?) -> Unit, 
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(subs, key = { "d" + it.id }) { FolderRow(vm, it, onOpen) }
-                items(shown, key = { it.id }) { FileRow(vm, it) }
+                items(subs, key = { "d" + it.id }) { FolderRow(env, it, onOpenFolder) }
+                items(shown, key = { it.id }) { FileRow(env, it) }
                 if (subs.isEmpty() && shown.isEmpty()) {
-                    item { Text("Nada por aqui ainda. Toque em Importar para adicionar arquivos.", color = V.Txt2) }
+                    item { Text("Nada por aqui ainda. Toque em Importar para adicionar arquivos.", color = V.NavySoft) }
                 }
             }
-            ExtendedFloatingActionButton(
-                onClick = { launcher.launch(arrayOf("*/*")) },
-                modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
-                containerColor = V.Gold,
-                contentColor = V.Bg,
-                icon = { Icon(Icons.Default.Add, contentDescription = null) },
-                text = { Text(if (busy) "Importando…" else "Importar") }
-            )
+            GlossButton(
+                text = if (busy) "Importando…" else "Importar",
+                icon = Icons.Default.Add,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)
+            ) {
+                launcher.launch(arrayOf("*/*"))
+            }
         }
     }
 
     if (newDlg) {
         TextDialog("Nova pasta", "", { newDlg = false }) {
-            vm.createFolder(it, cat, folderId)
+            vm.createFolder(it, catId, folderId)
             newDlg = false
         }
     }
 }
 
 @Composable
-fun FoldersTab(vm: VaultVM, onOpen: (String, Long?) -> Unit) {
-    val folders by vm.folders.collectAsStateWithLifecycle()
+fun FoldersTab(env: UiEnv, onOpen: (Long, Long?) -> Unit) {
+    val list = env.folders.filter { f ->
+        env.unlocked || env.cats.firstOrNull { it.id == f.categoryId }?.isPrivate != true
+    }
     LazyColumn(
         Modifier.fillMaxSize().padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        item { Title("Pastas") }
-        if (folders.isEmpty()) {
-            item { Text("Nenhuma pasta ainda. Abra uma categoria e toque no ícone de nova pasta.", color = V.Txt2) }
+        item { ScreenTitle("Pastas") }
+        if (list.isEmpty()) {
+            item { Text("Nenhuma pasta ainda. Abra uma categoria e toque no ícone de nova pasta.", color = V.NavySoft) }
         }
-        items(folders, key = { it.id }) { f ->
+        items(list, key = { it.id }) { f ->
             Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(V.Card)
-                    .clickable { onOpen(f.category, f.id) }.padding(10.dp),
+                Modifier.fillMaxWidth().glass(16.dp).clip(RoundedCornerShape(16.dp))
+                    .clickable { onOpen(f.categoryId, f.id) }.padding(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconBox(Icons.Default.Folder)
+                BubbleIcon(Icons.Default.Folder, 38.dp)
                 Spacer(Modifier.width(10.dp))
                 Column {
-                    Text(f.name)
-                    Text(f.category, color = V.Txt2, fontSize = 12.sp)
+                    Text(f.name, color = V.Navy)
+                    Text(env.catName(f.categoryId), color = V.NavySoft, fontSize = 12.sp)
                 }
             }
         }
@@ -546,41 +813,121 @@ fun FoldersTab(vm: VaultVM, onOpen: (String, Long?) -> Unit) {
 }
 
 @Composable
-fun Favs(vm: VaultVM) {
-    val files by vm.files.collectAsStateWithLifecycle()
-    val favs = files.filter { it.favorite }
+fun FavsScreen(env: UiEnv, files: List<FileEntity>) {
+    val favs = files.filter { it.favorite && (env.unlocked || !env.isPriv(it)) }
     LazyColumn(
         Modifier.fillMaxSize().padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        item { Title("Favoritos") }
+        item { ScreenTitle("Favoritos") }
         if (favs.isEmpty()) {
-            item { Text("Toque na estrela de um arquivo para favoritá-lo.", color = V.Txt2) }
+            item { Text("Toque na estrela de um arquivo para favoritá-lo.", color = V.NavySoft) }
         }
-        items(favs, key = { it.id }) { FileRow(vm, it) }
+        items(favs, key = { it.id }) { FileRow(env, it) }
     }
 }
 
 @Composable
-fun SettingsTab(vm: VaultVM) {
-    val files by vm.files.collectAsStateWithLifecycle()
+fun SectionCard(title: String, content: @Composable () -> Unit) {
+    Column(Modifier.fillMaxWidth().glass(18.dp).padding(14.dp)) {
+        Text(title, color = V.Navy, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(6.dp))
+        content()
+    }
+}
+
+@Composable
+fun SettingRow(icon: ImageVector, title: String, subtitle: String, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick).padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        BubbleIcon(icon, 36.dp)
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, color = V.Navy)
+            Text(subtitle, color = V.NavySoft, fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
+fun SettingsTab(env: UiEnv, files: List<FileEntity>) {
+    val vm = env.vm
+    var step by remember { mutableIntStateOf(0) }
     val total = files.sumOf { it.size }
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-        Title("Ajustes")
-        Column(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(V.Card).padding(14.dp)
-        ) {
-            Text("Biblioteca", fontWeight = FontWeight.Medium)
-            Spacer(Modifier.height(4.dp))
-            Text("${files.size} arquivos · ${fmtSize(total)}", color = V.Txt2)
+    val stamp = remember { SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()) }
+
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) vm.exportBackup(uri)
+    }
+    val restoreLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.restoreBackup(uri)
+    }
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        ScreenTitle("Ajustes")
+        SectionCard("Segurança") {
+            if (!env.hasPin) {
+                SettingRow(Icons.Default.Lock, "Definir PIN", "4 dígitos para proteger categorias e arquivos privados") {
+                    step = 5
+                }
+            } else {
+                SettingRow(Icons.Default.Security, "Alterar PIN", "Troca o PIN atual") { step = 1 }
+                SettingRow(Icons.Default.Lock, "Remover PIN", "Tudo que era privado passa a ser público") { step = 3 }
+                SettingRow(Icons.Default.Lock, "Bloquear agora", "Volta a pedir o PIN nos itens privados") { vm.lock() }
+            }
         }
-        Spacer(Modifier.height(10.dp))
-        Column(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(V.Card).padding(14.dp)
-        ) {
-            Text("Em breve", fontWeight = FontWeight.Medium)
-            Spacer(Modifier.height(4.dp))
-            Text("PIN para categorias privadas, backup em ZIP e visualizadores internos.", color = V.Txt2)
+        SectionCard("Backup") {
+            SettingRow(Icons.Default.Save, "Exportar backup", "Salva um ZIP com a biblioteca inteira") {
+                env.guard(true) { exportLauncher.launch("vault-backup-$stamp.zip") }
+            }
+            SettingRow(Icons.Default.Restore, "Restaurar backup", "Substitui a biblioteca atual pelo conteúdo do ZIP") {
+                step = 6
+            }
         }
+        SectionCard("Biblioteca") {
+            Text("${files.size} arquivos · ${fmtSize(total)}", color = V.NavySoft)
+        }
+        SectionCard("Sobre") {
+            Text("VAULT 0.2 · tudo fica salvo só neste aparelho.", color = V.NavySoft)
+        }
+        Spacer(Modifier.height(16.dp))
+    }
+
+    if (step == 1) {
+        PinDialog(vm, "Digite o PIN atual", { step = 2 }, { step = 0 })
+    }
+    if (step == 2 || step == 5) {
+        SetPinDialog(vm, { step = 0 }, { step = 0 })
+    }
+    if (step == 3) {
+        PinDialog(vm, "Digite o PIN", { step = 4 }, { step = 0 })
+    }
+    if (step == 4) {
+        AlertDialog(
+            onDismissRequest = { step = 0 },
+            title = { Text("Remover PIN?") },
+            text = { Text("Categorias e arquivos privados voltam a ser públicos.") },
+            confirmButton = { TextButton(onClick = { vm.removePin(); step = 0 }) { Text("Remover") } },
+            dismissButton = { TextButton(onClick = { step = 0 }) { Text("Cancelar") } }
+        )
+    }
+    if (step == 6) {
+        AlertDialog(
+            onDismissRequest = { step = 0 },
+            title = { Text("Restaurar backup?") },
+            text = { Text("Isso substitui toda a biblioteca atual pelos dados do backup.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    step = 0
+                    restoreLauncher.launch(arrayOf("*/*"))
+                }) { Text("Continuar") }
+            },
+            dismissButton = { TextButton(onClick = { step = 0 }) { Text("Cancelar") } }
+        )
     }
 }

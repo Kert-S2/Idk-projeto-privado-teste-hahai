@@ -1,35 +1,130 @@
 package com.vault.app
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.security.MessageDigest
 import java.util.UUID
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
 class VaultVM(app: Application) : AndroidViewModel(app) {
     private val dao = VaultDb.get(app).dao()
     private val dir = File(app.filesDir, "vault").apply { mkdirs() }
+    private val prefs = app.getSharedPreferences("vault_prefs", Context.MODE_PRIVATE)
 
     val files: StateFlow<List<FileEntity>> =
         dao.files().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val folders: StateFlow<List<FolderEntity>> =
         dao.folders().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val categories: StateFlow<List<CategoryEntity>> =
+        dao.categories().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
     val importing = MutableStateFlow(false)
+    val working = MutableStateFlow<String?>(null)
+    val unlocked = MutableStateFlow(false)
+    val hasPin = MutableStateFlow(prefs.contains("pin_hash"))
+    val pendingShare = MutableStateFlow<List<Uri>>(emptyList())
+    val toast = MutableSharedFlow<String>(extraBufferCapacity = 8)
+
+    private var fails = 0
+    private var blockedUntil = 0L
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (dao.categoryCount() == 0) seedCategories()
+        }
+    }
+
+    private suspend fun seedCategories() {
+        val defaults = listOf(
+            Pair("Roteiros", "movie"),
+            Pair("Projetos", "work"),
+            Pair("Imagens", "image"),
+            Pair("Áudios", "headphones"),
+            Pair("Documentos", "description"),
+            Pair("Referências", "bookmark")
+        )
+        defaults.forEachIndexed { i, p ->
+            dao.insertCategory(CategoryEntity(name = p.first, icon = p.second, position = i))
+        }
+    }
 
     fun fileOf(f: FileEntity): File = File(dir, f.internalName)
 
-    fun importFiles(uris: List<Uri>, category: String, folderId: Long?) {
+    // ---------- PIN ----------
+
+    private fun hash(salt: String, pin: String): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        return md.digest((salt + pin).toByteArray()).joinToString("") { "%02x".format(it) }
+    }
+
+    fun setPin(pin: String) {
+        val salt = UUID.randomUUID().toString()
+        prefs.edit().putString("pin_salt", salt).putString("pin_hash", hash(salt, pin)).apply()
+        hasPin.value = true
+        unlocked.value = true
+    }
+
+    // 0 = ok, 1 = errado, 2 = bloqueado temporariamente
+    fun checkPin(pin: String): Int {
+        if (System.currentTimeMillis() < blockedUntil) return 2
+        val salt = prefs.getString("pin_salt", null)
+        val h = prefs.getString("pin_hash", null)
+        if (salt == null || h == null) {
+            unlocked.value = true
+            return 0
+        }
+        if (hash(salt, pin) == h) {
+            fails = 0
+            unlocked.value = true
+            return 0
+        }
+        fails++
+        if (fails >= 3) {
+            fails = 0
+            blockedUntil = System.currentTimeMillis() + 30_000L
+            return 2
+        }
+        return 1
+    }
+
+    fun removePin() {
+        prefs.edit().remove("pin_salt").remove("pin_hash").apply()
+        hasPin.value = false
+        viewModelScope.launch(Dispatchers.IO) {
+            dao.unprivateFiles()
+            dao.unprivateCategories()
+        }
+    }
+
+    fun lock() {
+        unlocked.value = false
+    }
+
+    // ---------- Importação ----------
+
+    fun importFiles(uris: List<Uri>, categoryId: Long, folderId: Long?) {
         viewModelScope.launch(Dispatchers.IO) {
             importing.value = true
             val cr = getApplication<Application>().contentResolver
+            var ok = 0
             for (u in uris) {
                 try {
                     var name = "arquivo"
@@ -52,20 +147,30 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
                         FileEntity(
                             name = name,
                             ext = ext,
-                            category = category,
+                            categoryId = categoryId,
                             folderId = folderId,
                             internalName = internal,
                             size = out.length(),
                             importedAt = System.currentTimeMillis()
                         )
                     )
+                    ok++
                 } catch (e: Exception) {
                     e.printStackTrace()
                 }
             }
             importing.value = false
+            toast.tryEmit(if (ok == 1) "1 arquivo importado" else "$ok arquivos importados")
         }
     }
+
+    fun importShared(categoryId: Long) {
+        val list = pendingShare.value
+        pendingShare.value = emptyList()
+        if (list.isNotEmpty()) importFiles(list, categoryId, null)
+    }
+
+    // ---------- Arquivos ----------
 
     fun toggleFav(f: FileEntity) {
         viewModelScope.launch(Dispatchers.IO) { dao.updateFile(f.copy(favorite = !f.favorite)) }
@@ -80,8 +185,14 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) { dao.updateFile(f.copy(name = full)) }
     }
 
-    fun moveFile(f: FileEntity, category: String) {
-        viewModelScope.launch(Dispatchers.IO) { dao.updateFile(f.copy(category = category, folderId = null)) }
+    fun moveFile(f: FileEntity, categoryId: Long, folderId: Long?) {
+        viewModelScope.launch(Dispatchers.IO) {
+            dao.updateFile(f.copy(categoryId = categoryId, folderId = folderId))
+        }
+    }
+
+    fun setFilePrivate(f: FileEntity, priv: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) { dao.updateFile(f.copy(isPrivate = priv)) }
     }
 
     fun deleteFile(f: FileEntity) {
@@ -91,9 +202,11 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun createFolder(name: String, category: String, parentId: Long?) {
+    // ---------- Pastas ----------
+
+    fun createFolder(name: String, categoryId: Long, parentId: Long?) {
         viewModelScope.launch(Dispatchers.IO) {
-            dao.insertFolder(FolderEntity(name = name, category = category, parentId = parentId))
+            dao.insertFolder(FolderEntity(name = name, categoryId = categoryId, parentId = parentId))
         }
     }
 
@@ -112,5 +225,219 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
             dao.deleteFile(file)
         }
         dao.deleteFolder(f)
+    }
+
+    // ---------- Categorias ----------
+
+    fun createCategory(name: String, priv: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val pos = dao.maxPosition() + 1
+            dao.insertCategory(CategoryEntity(name = name, isPrivate = priv, icon = "folder", position = pos))
+        }
+    }
+
+    fun renameCategory(c: CategoryEntity, name: String) {
+        viewModelScope.launch(Dispatchers.IO) { dao.updateCategory(c.copy(name = name)) }
+    }
+
+    fun setCatPrivate(c: CategoryEntity, priv: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) { dao.updateCategory(c.copy(isPrivate = priv)) }
+    }
+
+    fun deleteCategory(c: CategoryEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            for (f in dao.filesInCategory(c.id)) fileOf(f).delete()
+            dao.deleteFilesOfCategory(c.id)
+            dao.deleteFoldersOfCategory(c.id)
+            dao.deleteCategory(c)
+        }
+    }
+
+    // ---------- Backup ----------
+
+    fun exportBackup(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            working.value = "Exportando backup…"
+            try {
+                val cr = getApplication<Application>().contentResolver
+                val meta = JSONObject()
+                meta.put("version", 1)
+                meta.put("pin_salt", prefs.getString("pin_salt", null) ?: JSONObject.NULL)
+                meta.put("pin_hash", prefs.getString("pin_hash", null) ?: JSONObject.NULL)
+
+                val cats = JSONArray()
+                for (c in dao.allCategories()) {
+                    val o = JSONObject()
+                    o.put("id", c.id)
+                    o.put("name", c.name)
+                    o.put("isPrivate", c.isPrivate)
+                    o.put("icon", c.icon)
+                    o.put("position", c.position)
+                    cats.put(o)
+                }
+                meta.put("categories", cats)
+
+                val fol = JSONArray()
+                for (f in dao.allFolders()) {
+                    val o = JSONObject()
+                    o.put("id", f.id)
+                    o.put("name", f.name)
+                    o.put("categoryId", f.categoryId)
+                    o.put("parentId", f.parentId ?: JSONObject.NULL)
+                    fol.put(o)
+                }
+                meta.put("folders", fol)
+
+                val allFiles = dao.allFiles()
+                val fil = JSONArray()
+                for (f in allFiles) {
+                    val o = JSONObject()
+                    o.put("id", f.id)
+                    o.put("name", f.name)
+                    o.put("ext", f.ext)
+                    o.put("categoryId", f.categoryId)
+                    o.put("folderId", f.folderId ?: JSONObject.NULL)
+                    o.put("internalName", f.internalName)
+                    o.put("size", f.size)
+                    o.put("importedAt", f.importedAt)
+                    o.put("favorite", f.favorite)
+                    o.put("lastOpened", f.lastOpened)
+                    o.put("isPrivate", f.isPrivate)
+                    fil.put(o)
+                }
+                meta.put("files", fil)
+
+                val os = cr.openOutputStream(uri, "wt") ?: throw Exception("Sem acesso ao destino")
+                os.use { raw ->
+                    ZipOutputStream(BufferedOutputStream(raw)).use { zip ->
+                        zip.putNextEntry(ZipEntry("meta.json"))
+                        zip.write(meta.toString().toByteArray(Charsets.UTF_8))
+                        zip.closeEntry()
+                        for (f in allFiles) {
+                            val file = fileOf(f)
+                            if (file.exists()) {
+                                zip.putNextEntry(ZipEntry("files/" + f.internalName))
+                                file.inputStream().use { it.copyTo(zip) }
+                                zip.closeEntry()
+                            }
+                        }
+                    }
+                }
+                toast.tryEmit("Backup salvo")
+            } catch (e: Exception) {
+                e.printStackTrace()
+                toast.tryEmit("Não foi possível salvar o backup")
+            }
+            working.value = null
+        }
+    }
+
+    fun restoreBackup(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            working.value = "Restaurando backup…"
+            val app = getApplication<Application>()
+            val tmp = File(app.cacheDir, "restore")
+            try {
+                tmp.deleteRecursively()
+                tmp.mkdirs()
+                var metaText: String? = null
+                val input = app.contentResolver.openInputStream(uri) ?: throw Exception("Sem acesso ao arquivo")
+                input.use { raw ->
+                    ZipInputStream(BufferedInputStream(raw)).use { z ->
+                        var e = z.nextEntry
+                        while (e != null) {
+                            val n = e.name
+                            if (n == "meta.json") {
+                                metaText = z.readBytes().toString(Charsets.UTF_8)
+                            } else if (n.startsWith("files/") && !e.isDirectory) {
+                                val target = File(tmp, File(n).name)
+                                target.outputStream().use { o -> z.copyTo(o) }
+                            }
+                            z.closeEntry()
+                            e = z.nextEntry
+                        }
+                    }
+                }
+                val mt = metaText ?: throw Exception("Backup inválido")
+                val meta = JSONObject(mt)
+
+                val cats = ArrayList<CategoryEntity>()
+                val ca = meta.getJSONArray("categories")
+                for (i in 0 until ca.length()) {
+                    val o = ca.getJSONObject(i)
+                    cats.add(
+                        CategoryEntity(
+                            id = o.getLong("id"),
+                            name = o.getString("name"),
+                            isPrivate = o.getBoolean("isPrivate"),
+                            icon = o.optString("icon", "folder"),
+                            position = o.optInt("position", 0)
+                        )
+                    )
+                }
+                val fols = ArrayList<FolderEntity>()
+                val fa = meta.getJSONArray("folders")
+                for (i in 0 until fa.length()) {
+                    val o = fa.getJSONObject(i)
+                    fols.add(
+                        FolderEntity(
+                            id = o.getLong("id"),
+                            name = o.getString("name"),
+                            categoryId = o.getLong("categoryId"),
+                            parentId = if (o.isNull("parentId")) null else o.getLong("parentId")
+                        )
+                    )
+                }
+                val fils = ArrayList<FileEntity>()
+                val la = meta.getJSONArray("files")
+                for (i in 0 until la.length()) {
+                    val o = la.getJSONObject(i)
+                    fils.add(
+                        FileEntity(
+                            id = o.getLong("id"),
+                            name = o.getString("name"),
+                            ext = o.getString("ext"),
+                            categoryId = o.getLong("categoryId"),
+                            folderId = if (o.isNull("folderId")) null else o.getLong("folderId"),
+                            internalName = o.getString("internalName"),
+                            size = o.getLong("size"),
+                            importedAt = o.getLong("importedAt"),
+                            favorite = o.getBoolean("favorite"),
+                            lastOpened = o.optLong("lastOpened", 0),
+                            isPrivate = o.getBoolean("isPrivate")
+                        )
+                    )
+                }
+
+                dir.listFiles()?.forEach { it.delete() }
+                dao.clearFiles()
+                dao.clearFolders()
+                dao.clearCategories()
+                tmp.listFiles()?.forEach { f ->
+                    f.copyTo(File(dir, f.name), overwrite = true)
+                }
+                dao.putCategories(cats)
+                dao.putFolders(fols)
+                dao.putFiles(fils)
+
+                if (!meta.isNull("pin_hash") && !meta.isNull("pin_salt")) {
+                    prefs.edit()
+                        .putString("pin_salt", meta.getString("pin_salt"))
+                        .putString("pin_hash", meta.getString("pin_hash"))
+                        .apply()
+                    hasPin.value = true
+                } else {
+                    prefs.edit().remove("pin_salt").remove("pin_hash").apply()
+                    hasPin.value = false
+                }
+                unlocked.value = false
+                toast.tryEmit("Backup restaurado")
+            } catch (e: Exception) {
+                e.printStackTrace()
+                toast.tryEmit("Não foi possível restaurar este backup")
+            }
+            tmp.deleteRecursively()
+            working.value = null
+        }
     }
 }

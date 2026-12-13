@@ -13,13 +13,26 @@ android {
         applicationId = "com.vault.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2"
+    }
+
+    signingConfigs {
+        create("vault") {
+            storeFile = rootProject.file("vault.keystore")
+            storePassword = "vaultapp"
+            keyAlias = "vault"
+            keyPassword = "vaultapp"
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("vault")
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("vault")
         }
     }
     compileOptions {
