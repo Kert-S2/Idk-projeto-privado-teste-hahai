@@ -40,6 +40,7 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
     val working = MutableStateFlow<String?>(null)
     val unlocked = MutableStateFlow(false)
     val hasPin = MutableStateFlow(prefs.contains("pin_hash"))
+    val cloudConnected = MutableStateFlow(prefs.contains("cloud_key_id"))
     val pendingShare = MutableStateFlow<List<Uri>>(emptyList())
     val toast = MutableSharedFlow<String>(extraBufferCapacity = 8)
 
@@ -303,6 +304,7 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
                     o.put("favorite", f.favorite)
                     o.put("lastOpened", f.lastOpened)
                     o.put("isPrivate", f.isPrivate)
+                    o.put("cloud", f.cloud)
                     fil.put(o)
                 }
                 meta.put("files", fil)
@@ -404,7 +406,8 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
                             importedAt = o.getLong("importedAt"),
                             favorite = o.getBoolean("favorite"),
                             lastOpened = o.optLong("lastOpened", 0),
-                            isPrivate = o.getBoolean("isPrivate")
+                            isPrivate = o.getBoolean("isPrivate"),
+                            cloud = o.optInt("cloud", 0)
                         )
                     )
                 }
@@ -437,6 +440,241 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
                 toast.tryEmit("Não foi possível restaurar este backup")
             }
             tmp.deleteRecursively()
+            working.value = null
+        }
+    }
+
+    // ---------- Nuvem (Backblaze B2 / S3) ----------
+
+    private val manifestKey = "vault/manifest.json"
+
+    private fun cloudKey(f: FileEntity): String = "vault/files/" + f.internalName
+
+    private fun cloudConfig(): CloudConfig? {
+        val k = prefs.getString("cloud_key_id", null)
+        val s = prefs.getString("cloud_app_key", null)
+        val b = prefs.getString("cloud_bucket", null)
+        val e = prefs.getString("cloud_endpoint", null)
+        if (k.isNullOrBlank() || s.isNullOrBlank() || b.isNullOrBlank() || e.isNullOrBlank()) return null
+        return CloudConfig(k, s, b, e)
+    }
+
+    fun connectCloud(keyId: String, appKey: String, bucket: String, endpoint: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            working.value = "Testando conexão…"
+            try {
+                val cfg = CloudConfig(keyId.trim(), appKey.trim(), bucket.trim(), endpoint.trim())
+                S3Client(cfg).test()
+                prefs.edit()
+                    .putString("cloud_key_id", cfg.keyId)
+                    .putString("cloud_app_key", cfg.appKey)
+                    .putString("cloud_bucket", cfg.bucket)
+                    .putString("cloud_endpoint", cfg.endpoint)
+                    .apply()
+                cloudConnected.value = true
+                toast.tryEmit("Nuvem conectada")
+            } catch (e: Exception) {
+                toast.tryEmit("Não foi possível conectar: " + e.message)
+            }
+            working.value = null
+        }
+    }
+
+    fun disconnectCloud() {
+        prefs.edit()
+            .remove("cloud_key_id")
+            .remove("cloud_app_key")
+            .remove("cloud_bucket")
+            .remove("cloud_endpoint")
+            .apply()
+        cloudConnected.value = false
+    }
+
+    private fun isPrivateFile(f: FileEntity): Boolean =
+        f.isPrivate || (categories.value.firstOrNull { it.id == f.categoryId }?.isPrivate == true)
+
+    private fun folderPathNames(folderId: Long?): List<String> {
+        val all = folders.value
+        val names = ArrayList<String>()
+        var cur = all.firstOrNull { it.id == folderId }
+        var n = 0
+        while (cur != null && n < 20) {
+            names.add(0, cur.name)
+            val pid = cur.parentId
+            cur = if (pid == null) null else all.firstOrNull { it.id == pid }
+            n++
+        }
+        return names
+    }
+
+    private fun manifestEntry(f: FileEntity): JSONObject {
+        val o = JSONObject()
+        o.put("id", f.internalName)
+        o.put("name", f.name)
+        o.put("ext", f.ext)
+        o.put("size", f.size)
+        o.put("category", categories.value.firstOrNull { it.id == f.categoryId }?.name ?: "")
+        val path = JSONArray()
+        for (n in folderPathNames(f.folderId)) path.put(n)
+        o.put("folderPath", path)
+        o.put("favorite", f.favorite)
+        o.put("importedAt", f.importedAt)
+        o.put("private", false)
+        return o
+    }
+
+    private fun updateManifest(s3: S3Client, add: List<JSONObject>, remove: List<String>) {
+        val cur = s3.getBytes(manifestKey)
+        val root = if (cur == null) {
+            JSONObject().put("format", "vault-manifest").put("version", 1)
+        } else {
+            JSONObject(String(cur, Charsets.UTF_8))
+        }
+        val arr = root.optJSONArray("files") ?: JSONArray()
+        val map = LinkedHashMap<String, JSONObject>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            map[o.getString("id")] = o
+        }
+        for (id in remove) map.remove(id)
+        for (e in add) map[e.getString("id")] = e
+        val out = JSONArray()
+        for (o in map.values) out.put(o)
+        root.put("files", out)
+        root.put("updatedAt", System.currentTimeMillis())
+        s3.putBytes(manifestKey, root.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    fun uploadToCloud(f: FileEntity) {
+        if (isPrivateFile(f)) {
+            toast.tryEmit("Arquivos privados ainda não podem ir para a nuvem")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            working.value = "Enviando para a nuvem…"
+            try {
+                val cfg = cloudConfig() ?: throw Exception("Nuvem não conectada")
+                val file = fileOf(f)
+                if (!file.exists()) throw Exception("Arquivo não está neste aparelho")
+                val s3 = S3Client(cfg)
+                s3.putFile(cloudKey(f), file)
+                updateManifest(s3, listOf(manifestEntry(f)), emptyList())
+                val cur = dao.fileById(f.id)
+                if (cur != null) dao.updateFile(cur.copy(cloud = 1))
+                toast.tryEmit("Enviado para a nuvem")
+            } catch (e: Exception) {
+                e.printStackTrace()
+                toast.tryEmit("Falha ao enviar: " + e.message)
+            }
+            working.value = null
+        }
+    }
+
+    fun downloadFromCloud(f: FileEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            working.value = "Baixando da nuvem…"
+            try {
+                val cfg = cloudConfig() ?: throw Exception("Nuvem não conectada")
+                S3Client(cfg).getToFile(cloudKey(f), fileOf(f))
+                val cur = dao.fileById(f.id)
+                if (cur != null) dao.updateFile(cur.copy(cloud = 1, size = fileOf(f).length()))
+                toast.tryEmit("Arquivo baixado")
+            } catch (e: Exception) {
+                e.printStackTrace()
+                toast.tryEmit("Falha ao baixar: " + e.message)
+            }
+            working.value = null
+        }
+    }
+
+    fun removeLocalCopy(f: FileEntity) {
+        if (f.cloud != 1) return
+        viewModelScope.launch(Dispatchers.IO) {
+            fileOf(f).delete()
+            val cur = dao.fileById(f.id)
+            if (cur != null) dao.updateFile(cur.copy(cloud = 2))
+            toast.tryEmit("Removido do aparelho. Continua na nuvem.")
+        }
+    }
+
+    fun deleteFromCloud(f: FileEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            working.value = "Apagando da nuvem…"
+            try {
+                val cfg = cloudConfig() ?: throw Exception("Nuvem não conectada")
+                val s3 = S3Client(cfg)
+                s3.delete(cloudKey(f))
+                updateManifest(s3, emptyList(), listOf(f.internalName))
+                val cur = dao.fileById(f.id)
+                if (cur != null) {
+                    if (cur.cloud == 2) dao.deleteFile(cur) else dao.updateFile(cur.copy(cloud = 0))
+                }
+                toast.tryEmit("Apagado da nuvem")
+            } catch (e: Exception) {
+                e.printStackTrace()
+                toast.tryEmit("Falha ao apagar da nuvem: " + e.message)
+            }
+            working.value = null
+        }
+    }
+
+    fun syncFromCloud() {
+        viewModelScope.launch(Dispatchers.IO) {
+            working.value = "Sincronizando…"
+            try {
+                val cfg = cloudConfig() ?: throw Exception("Nuvem não conectada")
+                val data = S3Client(cfg).getBytes(manifestKey)
+                if (data == null) {
+                    toast.tryEmit("Ainda não há nada na nuvem")
+                } else {
+                    val arr = JSONObject(String(data, Charsets.UTF_8)).optJSONArray("files") ?: JSONArray()
+                    var added = 0
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val id = o.getString("id")
+                        val ex = dao.fileByInternal(id)
+                        if (ex != null) {
+                            if (ex.cloud == 0) dao.updateFile(ex.copy(cloud = 1))
+                        } else {
+                            val catName = o.optString("category", "").ifBlank { "Importados" }
+                            val cat = dao.categoryByName(catName)
+                            val catId = cat?.id ?: dao.insertCategory(
+                                CategoryEntity(name = catName, icon = "folder", position = dao.maxPosition() + 1)
+                            )
+                            var parent: Long? = null
+                            val fp = o.optJSONArray("folderPath")
+                            if (fp != null) {
+                                for (j in 0 until fp.length()) {
+                                    val nm = fp.getString(j)
+                                    val fo = dao.folderByName(catId, nm, parent)
+                                    parent = fo?.id ?: dao.insertFolder(
+                                        FolderEntity(name = nm, categoryId = catId, parentId = parent)
+                                    )
+                                }
+                            }
+                            dao.insertFile(
+                                FileEntity(
+                                    name = o.getString("name"),
+                                    ext = o.optString("ext", ""),
+                                    categoryId = catId,
+                                    folderId = parent,
+                                    internalName = id,
+                                    size = o.optLong("size", 0),
+                                    importedAt = o.optLong("importedAt", System.currentTimeMillis()),
+                                    favorite = o.optBoolean("favorite", false),
+                                    isPrivate = false,
+                                    cloud = 2
+                                )
+                            )
+                            added++
+                        }
+                    }
+                    toast.tryEmit(if (added == 0) "Tudo em dia" else "$added arquivo(s) novo(s) da nuvem")
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+                toast.tryEmit("Falha ao sincronizar: " + e.message)
+            }
             working.value = null
         }
     }

@@ -31,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -226,5 +227,43 @@ fun MoveDialog(env: UiEnv, onDismiss: () -> Unit, onMove: (Long, Long?) -> Unit)
                 Text(if (selCat != null) "Voltar" else "Fechar")
             }
         }
+    )
+}
+
+@Composable
+fun CloudDialog(onConnect: (String, String, String, String) -> Unit, onDismiss: () -> Unit) {
+    var k by remember { mutableStateOf("") }
+    var s by remember { mutableStateOf("") }
+    var b by remember { mutableStateOf("") }
+    var e by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Conectar nuvem") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(value = k, onValueChange = { k = it }, singleLine = true, label = { Text("keyID") })
+                OutlinedTextField(
+                    value = s,
+                    onValueChange = { s = it },
+                    singleLine = true,
+                    label = { Text("applicationKey") },
+                    visualTransformation = PasswordVisualTransformation()
+                )
+                OutlinedTextField(value = b, onValueChange = { b = it }, singleLine = true, label = { Text("Nome da bucket") })
+                OutlinedTextField(
+                    value = e,
+                    onValueChange = { e = it },
+                    singleLine = true,
+                    label = { Text("Endpoint") },
+                    placeholder = { Text("s3.us-west-004.backblazeb2.com") }
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (k.isNotBlank() && s.isNotBlank() && b.isNotBlank() && e.isNotBlank()) onConnect(k, s, b, e)
+            }) { Text("Conectar") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } }
     )
 }

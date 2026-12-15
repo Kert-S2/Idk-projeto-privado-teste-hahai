@@ -3,6 +3,7 @@ package com.vault.app
 import android.content.Context
 import androidx.room.Dao
 import androidx.room.Database
+import androidx.room.ColumnInfo
 import androidx.room.Delete
 import androidx.room.Entity
 import androidx.room.Insert
@@ -12,6 +13,8 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "categories")
@@ -43,7 +46,8 @@ data class FileEntity(
     val importedAt: Long,
     val favorite: Boolean = false,
     val lastOpened: Long = 0,
-    val isPrivate: Boolean = false
+    val isPrivate: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val cloud: Int = 0
 )
 
 @Dao
@@ -137,11 +141,29 @@ interface VaultDao {
 
     @Query("UPDATE categories SET isPrivate = 0")
     suspend fun unprivateCategories()
+
+    @Query("SELECT * FROM files WHERE id = :id LIMIT 1")
+    suspend fun fileById(id: Long): FileEntity?
+
+    @Query("SELECT * FROM files WHERE internalName = :n LIMIT 1")
+    suspend fun fileByInternal(n: String): FileEntity?
+
+    @Query("SELECT * FROM categories WHERE name = :n LIMIT 1")
+    suspend fun categoryByName(n: String): CategoryEntity?
+
+    @Query("SELECT * FROM folders WHERE categoryId = :c AND name = :n AND ((:p IS NULL AND parentId IS NULL) OR parentId = :p) LIMIT 1")
+    suspend fun folderByName(c: Long, n: String, p: Long?): FolderEntity?
+}
+
+val MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE files ADD COLUMN cloud INTEGER NOT NULL DEFAULT 0")
+    }
 }
 
 @Database(
     entities = [FileEntity::class, FolderEntity::class, CategoryEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class VaultDb : RoomDatabase() {
@@ -157,7 +179,7 @@ abstract class VaultDb : RoomDatabase() {
                     context.applicationContext,
                     VaultDb::class.java,
                     "vault.db"
-                ).fallbackToDestructiveMigration().build().also { instance = it }
+                ).addMigrations(MIGRATION_2_3).fallbackToDestructiveMigration().build().also { instance = it }
             }
         }
     }

@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -34,6 +35,10 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Folder
@@ -128,7 +133,8 @@ class UiEnv(
     val hasPin: Boolean,
     val guard: (Boolean, () -> Unit) -> Unit,
     val ensurePin: (() -> Unit) -> Unit,
-    val openFile: (FileEntity) -> Unit
+    val openFile: (FileEntity) -> Unit,
+    val cloudOn: Boolean
 ) {
     private val byId = cats.associateBy { it.id }
     fun catName(id: Long): String = byId[id]?.name ?: ""
@@ -191,6 +197,7 @@ fun VaultApp(vm: VaultVM) {
     val hasPin by vm.hasPin.collectAsStateWithLifecycle()
     val share by vm.pendingShare.collectAsStateWithLifecycle()
     val working by vm.working.collectAsStateWithLifecycle()
+    val cloudOn by vm.cloudConnected.collectAsStateWithLifecycle()
 
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var bCat by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -198,6 +205,7 @@ fun VaultApp(vm: VaultVM) {
     var viewing by remember { mutableStateOf<FileEntity?>(null) }
     var pinAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var setPinAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var askDownload by remember { mutableStateOf<FileEntity?>(null) }
 
     LaunchedEffect(Unit) {
         vm.toast.collect { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show() }
@@ -220,15 +228,19 @@ fun VaultApp(vm: VaultVM) {
     val openFile: (FileEntity) -> Unit = { f ->
         val priv = f.isPrivate || (cats.firstOrNull { it.id == f.categoryId }?.isPrivate == true)
         guard(priv) {
-            vm.touch(f)
-            if (viewerKind(f.ext).isNotEmpty()) {
-                viewing = f
+            if (f.cloud == 2) {
+                askDownload = f
             } else {
-                openExternal(ctx, f, vm)
+                vm.touch(f)
+                if (viewerKind(f.ext).isNotEmpty()) {
+                    viewing = f
+                } else {
+                    openExternal(ctx, f, vm)
+                }
             }
         }
     }
-    val env = UiEnv(vm, cats, folders, unlocked, hasPin, guard, ensurePin, openFile)
+    val env = UiEnv(vm, cats, folders, unlocked, hasPin, guard, ensurePin, openFile, cloudOn)
 
     LaunchedEffect(unlocked) {
         if (!unlocked && hasPin) {
@@ -328,6 +340,18 @@ fun VaultApp(vm: VaultVM) {
         val sa = setPinAction
         if (sa != null) {
             SetPinDialog(vm, { setPinAction = null; sa() }, { setPinAction = null })
+        }
+        val ad = askDownload
+        if (ad != null) {
+            AlertDialog(
+                onDismissRequest = { askDownload = null },
+                title = { Text("Arquivo só na nuvem") },
+                text = { Text("\"${ad.name}\" ainda não está neste aparelho. Baixar agora?") },
+                confirmButton = {
+                    TextButton(onClick = { askDownload = null; vm.downloadFromCloud(ad) }) { Text("Baixar") }
+                },
+                dismissButton = { TextButton(onClick = { askDownload = null }) { Text("Cancelar") } }
+            )
         }
         if (share.isNotEmpty()) {
             AlertDialog(
@@ -571,6 +595,14 @@ fun FileRow(env: UiEnv, f: FileEntity) {
                 overflow = TextOverflow.Ellipsis
             )
         }
+        if (!locked && f.cloud > 0) {
+            Icon(
+                if (f.cloud == 2) Icons.Default.CloudDownload else Icons.Default.CloudDone,
+                contentDescription = "Nuvem",
+                tint = if (f.cloud == 2) V.Blue else V.GreenB,
+                modifier = Modifier.size(20.dp)
+            )
+        }
         if (!locked) {
             IconButton(onClick = { vm.toggleFav(f) }) {
                 Icon(
@@ -597,6 +629,18 @@ fun FileRow(env: UiEnv, f: FileEntity) {
                             }
                         }
                     )
+                    if (env.cloudOn && f.cloud == 0) {
+                        DropdownMenuItem(text = { Text("Enviar para a nuvem") }, onClick = { menu = false; vm.uploadToCloud(f) })
+                    }
+                    if (env.cloudOn && f.cloud == 2) {
+                        DropdownMenuItem(text = { Text("Baixar da nuvem") }, onClick = { menu = false; vm.downloadFromCloud(f) })
+                    }
+                    if (env.cloudOn && f.cloud == 1) {
+                        DropdownMenuItem(text = { Text("Remover do aparelho") }, onClick = { menu = false; dlg = 4 })
+                    }
+                    if (env.cloudOn && f.cloud > 0) {
+                        DropdownMenuItem(text = { Text("Excluir da nuvem") }, onClick = { menu = false; dlg = 5 })
+                    }
                     DropdownMenuItem(text = { Text("Excluir") }, onClick = { menu = false; dlg = 2 })
                 }
             }
@@ -613,7 +657,7 @@ fun FileRow(env: UiEnv, f: FileEntity) {
         AlertDialog(
             onDismissRequest = { dlg = 0 },
             title = { Text("Excluir arquivo?") },
-            text = { Text("\"${f.name}\" será removido da biblioteca.") },
+            text = { Text("\"${f.name}\" será removido da biblioteca. A cópia na nuvem, se existir, não é apagada.") },
             confirmButton = { TextButton(onClick = { vm.deleteFile(f); dlg = 0 }) { Text("Excluir") } },
             dismissButton = { TextButton(onClick = { dlg = 0 }) { Text("Cancelar") } }
         )
@@ -623,6 +667,29 @@ fun FileRow(env: UiEnv, f: FileEntity) {
             vm.moveFile(f, catId, folderId)
             dlg = 0
         }
+    }
+    if (dlg == 4) {
+        AlertDialog(
+            onDismissRequest = { dlg = 0 },
+            title = { Text("Remover do aparelho?") },
+            text = { Text("O arquivo continua na nuvem e pode ser baixado de novo quando quiser.") },
+            confirmButton = { TextButton(onClick = { vm.removeLocalCopy(f); dlg = 0 }) { Text("Remover") } },
+            dismissButton = { TextButton(onClick = { dlg = 0 }) { Text("Cancelar") } }
+        )
+    }
+    if (dlg == 5) {
+        AlertDialog(
+            onDismissRequest = { dlg = 0 },
+            title = { Text("Excluir da nuvem?") },
+            text = {
+                Text(
+                    if (f.cloud == 2) "A cópia na nuvem será apagada e, como o arquivo só existe lá, ele some da biblioteca."
+                    else "A cópia na nuvem será apagada. A cópia neste aparelho continua."
+                )
+            },
+            confirmButton = { TextButton(onClick = { vm.deleteFromCloud(f); dlg = 0 }) { Text("Excluir") } },
+            dismissButton = { TextButton(onClick = { dlg = 0 }) { Text("Cancelar") } }
+        )
     }
 }
 
@@ -855,6 +922,7 @@ fun SettingRow(icon: ImageVector, title: String, subtitle: String, onClick: () -
 fun SettingsTab(env: UiEnv, files: List<FileEntity>) {
     val vm = env.vm
     var step by remember { mutableIntStateOf(0) }
+    var cloudDlg by remember { mutableStateOf(false) }
     val total = files.sumOf { it.size }
     val stamp = remember { SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()) }
 
@@ -889,11 +957,31 @@ fun SettingsTab(env: UiEnv, files: List<FileEntity>) {
                 step = 6
             }
         }
+        SectionCard("Nuvem") {
+            if (!env.cloudOn) {
+                SettingRow(Icons.Default.Cloud, "Conectar nuvem", "Backblaze B2: guarda e sincroniza seus arquivos") {
+                    cloudDlg = true
+                }
+            } else {
+                SettingRow(Icons.Default.Sync, "Sincronizar agora", "Traz da nuvem os arquivos novos") {
+                    vm.syncFromCloud()
+                }
+                SettingRow(Icons.Default.Cloud, "Desconectar nuvem", "Apaga as chaves deste aparelho (a nuvem não é afetada)") {
+                    step = 7
+                }
+            }
+            Text(
+                "Arquivos privados ainda não vão para a nuvem.",
+                color = V.NavySoft,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
         SectionCard("Biblioteca") {
             Text("${files.size} arquivos · ${fmtSize(total)}", color = V.NavySoft)
         }
         SectionCard("Sobre") {
-            Text("VAULT 0.2 · tudo fica salvo só neste aparelho.", color = V.NavySoft)
+            Text("VAULT 0.3 · tudo fica salvo só neste aparelho.", color = V.NavySoft)
         }
         Spacer(Modifier.height(16.dp))
     }
@@ -913,6 +1001,24 @@ fun SettingsTab(env: UiEnv, files: List<FileEntity>) {
             title = { Text("Remover PIN?") },
             text = { Text("Categorias e arquivos privados voltam a ser públicos.") },
             confirmButton = { TextButton(onClick = { vm.removePin(); step = 0 }) { Text("Remover") } },
+            dismissButton = { TextButton(onClick = { step = 0 }) { Text("Cancelar") } }
+        )
+    }
+    if (cloudDlg) {
+        CloudDialog(
+            onConnect = { k, s, b, e ->
+                cloudDlg = false
+                vm.connectCloud(k, s, b, e)
+            },
+            onDismiss = { cloudDlg = false }
+        )
+    }
+    if (step == 7) {
+        AlertDialog(
+            onDismissRequest = { step = 0 },
+            title = { Text("Desconectar nuvem?") },
+            text = { Text("As chaves são apagadas deste aparelho. Seus arquivos na nuvem continuam lá.") },
+            confirmButton = { TextButton(onClick = { vm.disconnectCloud(); step = 0 }) { Text("Desconectar") } },
             dismissButton = { TextButton(onClick = { step = 0 }) { Text("Cancelar") } }
         )
     }
