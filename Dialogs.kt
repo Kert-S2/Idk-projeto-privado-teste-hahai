@@ -231,7 +231,7 @@ fun MoveDialog(env: UiEnv, onDismiss: () -> Unit, onMove: (Long, Long?) -> Unit)
 }
 
 @Composable
-fun CloudDialog(onConnect: (String, String, String, String) -> Unit, onDismiss: () -> Unit) {
+fun CloudDialog(status: String, onConnect: (String, String, String, String) -> Unit, onDismiss: () -> Unit) {
     var k by remember { mutableStateOf("") }
     var s by remember { mutableStateOf("") }
     var b by remember { mutableStateOf("") }
@@ -257,6 +257,13 @@ fun CloudDialog(onConnect: (String, String, String, String) -> Unit, onDismiss: 
                     label = { Text("Endpoint") },
                     placeholder = { Text("s3.us-west-004.backblazeb2.com") }
                 )
+                if (status.isNotEmpty()) {
+                    Text(
+                        status,
+                        color = if (status.startsWith("Erro")) V.Danger else V.NavySoft,
+                        fontSize = 13.sp
+                    )
+                }
             }
         },
         confirmButton = {

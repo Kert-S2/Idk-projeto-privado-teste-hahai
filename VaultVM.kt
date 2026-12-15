@@ -41,6 +41,7 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
     val unlocked = MutableStateFlow(false)
     val hasPin = MutableStateFlow(prefs.contains("pin_hash"))
     val cloudConnected = MutableStateFlow(prefs.contains("cloud_key_id"))
+    val cloudStatus = MutableStateFlow("")
     val pendingShare = MutableStateFlow<List<Uri>>(emptyList())
     val toast = MutableSharedFlow<String>(extraBufferCapacity = 8)
 
@@ -461,7 +462,7 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
 
     fun connectCloud(keyId: String, appKey: String, bucket: String, endpoint: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            working.value = "Testando conexão…"
+            cloudStatus.value = "Testando conexão…"
             try {
                 val cfg = CloudConfig(keyId.trim(), appKey.trim(), bucket.trim(), endpoint.trim())
                 S3Client(cfg).test()
@@ -472,11 +473,13 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
                     .putString("cloud_endpoint", cfg.endpoint)
                     .apply()
                 cloudConnected.value = true
+                cloudStatus.value = "Conectado à bucket " + cfg.bucket
                 toast.tryEmit("Nuvem conectada")
-            } catch (e: Exception) {
-                toast.tryEmit("Não foi possível conectar: " + e.message)
+            } catch (e: Throwable) {
+                e.printStackTrace()
+                cloudStatus.value = "Erro: " + e.javaClass.simpleName + " - " + (e.message ?: "sem detalhes")
+                toast.tryEmit("Não foi possível conectar")
             }
-            working.value = null
         }
     }
 

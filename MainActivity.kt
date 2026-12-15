@@ -923,6 +923,8 @@ fun SettingsTab(env: UiEnv, files: List<FileEntity>) {
     val vm = env.vm
     var step by remember { mutableIntStateOf(0) }
     var cloudDlg by remember { mutableStateOf(false) }
+    val cloudStatus by vm.cloudStatus.collectAsStateWithLifecycle()
+    LaunchedEffect(env.cloudOn) { if (env.cloudOn) cloudDlg = false }
     val total = files.sumOf { it.size }
     val stamp = remember { SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()) }
 
@@ -960,6 +962,7 @@ fun SettingsTab(env: UiEnv, files: List<FileEntity>) {
         SectionCard("Nuvem") {
             if (!env.cloudOn) {
                 SettingRow(Icons.Default.Cloud, "Conectar nuvem", "Backblaze B2: guarda e sincroniza seus arquivos") {
+                    vm.cloudStatus.value = ""
                     cloudDlg = true
                 }
             } else {
@@ -969,6 +972,14 @@ fun SettingsTab(env: UiEnv, files: List<FileEntity>) {
                 SettingRow(Icons.Default.Cloud, "Desconectar nuvem", "Apaga as chaves deste aparelho (a nuvem não é afetada)") {
                     step = 7
                 }
+            }
+            if (cloudStatus.isNotEmpty()) {
+                Text(
+                    cloudStatus,
+                    color = if (cloudStatus.startsWith("Erro")) V.Danger else V.NavySoft,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
             }
             Text(
                 "Arquivos privados ainda não vão para a nuvem.",
@@ -1006,10 +1017,8 @@ fun SettingsTab(env: UiEnv, files: List<FileEntity>) {
     }
     if (cloudDlg) {
         CloudDialog(
-            onConnect = { k, s, b, e ->
-                cloudDlg = false
-                vm.connectCloud(k, s, b, e)
-            },
+            status = cloudStatus,
+            onConnect = { k, s, b, e -> vm.connectCloud(k, s, b, e) },
             onDismiss = { cloudDlg = false }
         )
     }
