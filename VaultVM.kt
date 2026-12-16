@@ -206,14 +206,16 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
 
     // ---------- Pastas ----------
 
-    fun createFolder(name: String, categoryId: Long, parentId: Long?) {
+    fun createFolder(name: String, categoryId: Long, parentId: Long?, icon: String, colorIdx: Int) {
         viewModelScope.launch(Dispatchers.IO) {
-            dao.insertFolder(FolderEntity(name = name, categoryId = categoryId, parentId = parentId))
+            dao.insertFolder(
+                FolderEntity(name = name, categoryId = categoryId, parentId = parentId, icon = icon, colorIdx = colorIdx)
+            )
         }
     }
 
-    fun renameFolder(f: FolderEntity, name: String) {
-        viewModelScope.launch(Dispatchers.IO) { dao.updateFolder(f.copy(name = name)) }
+    fun updateFolder(f: FolderEntity, name: String, icon: String, colorIdx: Int) {
+        viewModelScope.launch(Dispatchers.IO) { dao.updateFolder(f.copy(name = name, icon = icon, colorIdx = colorIdx)) }
     }
 
     fun deleteFolder(f: FolderEntity) {
@@ -231,15 +233,32 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
 
     // ---------- Categorias ----------
 
-    fun createCategory(name: String, priv: Boolean) {
+    fun createCategory(name: String, priv: Boolean, icon: String, colorIdx: Int) {
         viewModelScope.launch(Dispatchers.IO) {
             val pos = dao.maxPosition() + 1
-            dao.insertCategory(CategoryEntity(name = name, isPrivate = priv, icon = "folder", position = pos))
+            dao.insertCategory(
+                CategoryEntity(name = name, isPrivate = priv, icon = icon, position = pos, colorIdx = colorIdx)
+            )
         }
     }
 
-    fun renameCategory(c: CategoryEntity, name: String) {
-        viewModelScope.launch(Dispatchers.IO) { dao.updateCategory(c.copy(name = name)) }
+    fun updateCategory(c: CategoryEntity, name: String, icon: String, colorIdx: Int) {
+        viewModelScope.launch(Dispatchers.IO) { dao.updateCategory(c.copy(name = name, icon = icon, colorIdx = colorIdx)) }
+    }
+
+    fun moveCategory(c: CategoryEntity, delta: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val l = categories.value.toMutableList()
+            val i = l.indexOfFirst { it.id == c.id }
+            val j = i + delta
+            if (i < 0 || j < 0 || j >= l.size) return@launch
+            val tmp = l[i]
+            l[i] = l[j]
+            l[j] = tmp
+            l.forEachIndexed { idx, cat ->
+                if (cat.position != idx) dao.updateCategory(cat.copy(position = idx))
+            }
+        }
     }
 
     fun setCatPrivate(c: CategoryEntity, priv: Boolean) {
@@ -275,6 +294,7 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
                     o.put("isPrivate", c.isPrivate)
                     o.put("icon", c.icon)
                     o.put("position", c.position)
+                    o.put("colorIdx", c.colorIdx)
                     cats.put(o)
                 }
                 meta.put("categories", cats)
@@ -286,6 +306,8 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
                     o.put("name", f.name)
                     o.put("categoryId", f.categoryId)
                     o.put("parentId", f.parentId ?: JSONObject.NULL)
+                    o.put("icon", f.icon)
+                    o.put("colorIdx", f.colorIdx)
                     fol.put(o)
                 }
                 meta.put("folders", fol)
@@ -374,7 +396,8 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
                             name = o.getString("name"),
                             isPrivate = o.getBoolean("isPrivate"),
                             icon = o.optString("icon", "folder"),
-                            position = o.optInt("position", 0)
+                            position = o.optInt("position", 0),
+                            colorIdx = o.optInt("colorIdx", 0)
                         )
                     )
                 }
@@ -387,7 +410,9 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
                             id = o.getLong("id"),
                             name = o.getString("name"),
                             categoryId = o.getLong("categoryId"),
-                            parentId = if (o.isNull("parentId")) null else o.getLong("parentId")
+                            parentId = if (o.isNull("parentId")) null else o.getLong("parentId"),
+                            icon = o.optString("icon", "folder"),
+                            colorIdx = o.optInt("colorIdx", 0)
                         )
                     )
                 }
@@ -464,7 +489,12 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             cloudStatus.value = "Testando conexão…"
             try {
-                val cfg = CloudConfig(keyId.trim(), appKey.trim(), bucket.trim(), endpoint.trim())
+                val cfg = CloudConfig(
+                    keyId.filter { !it.isWhitespace() },
+                    appKey.filter { !it.isWhitespace() },
+                    bucket.filter { !it.isWhitespace() },
+                    endpoint.filter { !it.isWhitespace() }
+                )
                 S3Client(cfg).test()
                 prefs.edit()
                     .putString("cloud_key_id", cfg.keyId)
@@ -526,24 +556,98 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
         return o
     }
 
-    private fun updateManifest(s3: S3Client, add: List<JSONObject>, remove: List<String>) {
+    private fun catEntry(c: CategoryEntity): JSONObject {
+        val o = JSONObject()
+        o.put("name", c.name)
+        o.put("icon", c.icon)
+        o.put("colorIdx", c.colorIdx)
+        o.put("position", c.position)
+        o.put("private", false)
+        return o
+    }
+
+    private fun folderEntry(f: FolderEntity, catName: String): JSONObject {
+        val o = JSONObject()
+        o.put("category", catName)
+        val path = JSONArray()
+        for (n in folderPathNames(f.id)) path.put(n)
+        o.put("path", path)
+        o.put("icon", f.icon)
+        o.put("colorIdx", f.colorIdx)
+        return o
+    }
+
+    private fun folderKey(o: JSONObject): String {
+        val sb = StringBuilder(o.optString("category", ""))
+        val arr = o.optJSONArray("path")
+        if (arr != null) {
+            for (i in 0 until arr.length()) sb.append('\u0002').append(arr.getString(i))
+        }
+        return sb.toString()
+    }
+
+    private fun jsonStrings(arr: JSONArray?): List<String> {
+        val out = ArrayList<String>()
+        if (arr != null) {
+            for (i in 0 until arr.length()) out.add(arr.getString(i))
+        }
+        return out
+    }
+
+    private fun updateManifest(
+        s3: S3Client,
+        addFiles: List<JSONObject>,
+        removeFiles: List<String>,
+        addCats: List<JSONObject> = emptyList(),
+        addFolders: List<JSONObject> = emptyList(),
+        removeCats: List<String> = emptyList()
+    ) {
         val cur = s3.getBytes(manifestKey)
-        val root = if (cur == null) {
-            JSONObject().put("format", "vault-manifest").put("version", 1)
-        } else {
-            JSONObject(String(cur, Charsets.UTF_8))
+        val root = if (cur == null) JSONObject() else JSONObject(String(cur, Charsets.UTF_8))
+        root.put("format", "vault-manifest")
+        root.put("version", 2)
+
+        val fm = LinkedHashMap<String, JSONObject>()
+        val fa = root.optJSONArray("files")
+        if (fa != null) {
+            for (i in 0 until fa.length()) {
+                val o = fa.getJSONObject(i)
+                fm[o.getString("id")] = o
+            }
         }
-        val arr = root.optJSONArray("files") ?: JSONArray()
-        val map = LinkedHashMap<String, JSONObject>()
-        for (i in 0 until arr.length()) {
-            val o = arr.getJSONObject(i)
-            map[o.getString("id")] = o
+        for (id in removeFiles) fm.remove(id)
+        for (e in addFiles) fm[e.getString("id")] = e
+
+        val cm = LinkedHashMap<String, JSONObject>()
+        val ca = root.optJSONArray("categories")
+        if (ca != null) {
+            for (i in 0 until ca.length()) {
+                val o = ca.getJSONObject(i)
+                cm[o.getString("name")] = o
+            }
         }
-        for (id in remove) map.remove(id)
-        for (e in add) map[e.getString("id")] = e
-        val out = JSONArray()
-        for (o in map.values) out.put(o)
-        root.put("files", out)
+        for (n in removeCats) cm.remove(n)
+        for (e in addCats) cm[e.getString("name")] = e
+
+        val gm = LinkedHashMap<String, JSONObject>()
+        val ga = root.optJSONArray("folders")
+        if (ga != null) {
+            for (i in 0 until ga.length()) {
+                val o = ga.getJSONObject(i)
+                if (!removeCats.contains(o.optString("category", ""))) gm[folderKey(o)] = o
+            }
+        }
+        for (e in addFolders) gm[folderKey(e)] = e
+
+        val fo = JSONArray()
+        for (o in fm.values) fo.put(o)
+        val co = JSONArray()
+        for (o in cm.values) co.put(o)
+        val go = JSONArray()
+        for (o in gm.values) go.put(o)
+        root.put("files", fo)
+        root.put("categories", co)
+        root.put("folders", go)
         root.put("updatedAt", System.currentTimeMillis())
         s3.putBytes(manifestKey, root.toString().toByteArray(Charsets.UTF_8))
     }
@@ -573,6 +677,59 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun uploadCategoryToCloud(c: CategoryEntity) {
+        if (c.isPrivate) {
+            toast.tryEmit("Categorias privadas ainda não podem ir para a nuvem")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            working.value = "Preparando envio…"
+            var ok = 0
+            var fail = 0
+            var skipped = 0
+            try {
+                val cfg = cloudConfig() ?: throw Exception("Nuvem não conectada")
+                val s3 = S3Client(cfg)
+                val inCat = dao.filesInCategory(c.id)
+                val candidates = inCat.filter { !it.isPrivate }
+                skipped = inCat.size - candidates.size
+                val todo = candidates.filter { it.cloud == 0 && fileOf(it).exists() }
+                var i = 0
+                for (f in todo) {
+                    i++
+                    working.value = "Enviando " + i + " de " + todo.size + "…"
+                    try {
+                        s3.putFile(cloudKey(f), fileOf(f))
+                        val cur = dao.fileById(f.id)
+                        if (cur != null) dao.updateFile(cur.copy(cloud = 1))
+                        ok++
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                        fail++
+                    }
+                }
+                working.value = "Atualizando a lista na nuvem…"
+                val entries = ArrayList<JSONObject>()
+                for (f in dao.filesInCategory(c.id)) {
+                    if (!f.isPrivate && f.cloud > 0) entries.add(manifestEntry(f))
+                }
+                val fe = ArrayList<JSONObject>()
+                for (fo in folders.value) {
+                    if (fo.categoryId == c.id) fe.add(folderEntry(fo, c.name))
+                }
+                updateManifest(s3, entries, emptyList(), listOf(catEntry(c)), fe)
+                var msg = "Categoria enviada: " + ok + " arquivo(s)"
+                if (fail > 0) msg += ", " + fail + " com falha"
+                if (skipped > 0) msg += ", " + skipped + " privado(s) não enviado(s)"
+                toast.tryEmit(msg)
+            } catch (e: Exception) {
+                e.printStackTrace()
+                toast.tryEmit("Falha ao enviar a categoria: " + e.message)
+            }
+            working.value = null
+        }
+    }
+
     fun downloadFromCloud(f: FileEntity) {
         viewModelScope.launch(Dispatchers.IO) {
             working.value = "Baixando da nuvem…"
@@ -585,6 +742,40 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 e.printStackTrace()
                 toast.tryEmit("Falha ao baixar: " + e.message)
+            }
+            working.value = null
+        }
+    }
+
+    fun downloadCategory(c: CategoryEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            working.value = "Preparando download…"
+            var ok = 0
+            var fail = 0
+            try {
+                val cfg = cloudConfig() ?: throw Exception("Nuvem não conectada")
+                val s3 = S3Client(cfg)
+                val todo = dao.filesInCategory(c.id).filter { it.cloud == 2 }
+                var i = 0
+                for (f in todo) {
+                    i++
+                    working.value = "Baixando " + i + " de " + todo.size + "…"
+                    try {
+                        s3.getToFile(cloudKey(f), fileOf(f))
+                        val cur = dao.fileById(f.id)
+                        if (cur != null) dao.updateFile(cur.copy(cloud = 1, size = fileOf(f).length()))
+                        ok++
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                        fail++
+                    }
+                }
+                var msg = ok.toString() + " arquivo(s) baixado(s)"
+                if (fail > 0) msg += ", " + fail + " com falha"
+                toast.tryEmit(msg)
+            } catch (e: Exception) {
+                e.printStackTrace()
+                toast.tryEmit("Falha ao baixar a categoria: " + e.message)
             }
             working.value = null
         }
@@ -621,6 +812,65 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun deleteCategoryFromCloud(c: CategoryEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            working.value = "Apagando da nuvem…"
+            try {
+                val cfg = cloudConfig() ?: throw Exception("Nuvem não conectada")
+                val s3 = S3Client(cfg)
+                val onCloud = dao.filesInCategory(c.id).filter { it.cloud > 0 }
+                val ids = ArrayList<String>()
+                var i = 0
+                for (f in onCloud) {
+                    i++
+                    working.value = "Apagando " + i + " de " + onCloud.size + "…"
+                    try {
+                        s3.delete(cloudKey(f))
+                        ids.add(f.internalName)
+                        val cur = dao.fileById(f.id)
+                        if (cur != null) {
+                            if (cur.cloud == 2) dao.deleteFile(cur) else dao.updateFile(cur.copy(cloud = 0))
+                        }
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                    }
+                }
+                updateManifest(s3, emptyList(), ids, emptyList(), emptyList(), listOf(c.name))
+                toast.tryEmit("Categoria apagada da nuvem")
+            } catch (e: Exception) {
+                e.printStackTrace()
+                toast.tryEmit("Falha ao apagar da nuvem: " + e.message)
+            }
+            working.value = null
+        }
+    }
+
+    private suspend fun ensureFolderPath(catId: Long, path: List<String>, lastIcon: String, lastColor: Int): Long? {
+        var parent: Long? = null
+        for ((idx, nm) in path.withIndex()) {
+            val last = idx == path.size - 1
+            val fo = dao.folderByName(catId, nm, parent)
+            parent = fo?.id ?: dao.insertFolder(
+                FolderEntity(
+                    name = nm,
+                    categoryId = catId,
+                    parentId = parent,
+                    icon = if (last) lastIcon else "folder",
+                    colorIdx = if (last) lastColor else 0
+                )
+            )
+        }
+        return parent
+    }
+
+    private suspend fun ensureCategory(name: String, icon: String, colorIdx: Int, position: Int): Long {
+        val cat = dao.categoryByName(name)
+        if (cat != null) return cat.id
+        return dao.insertCategory(
+            CategoryEntity(name = name, icon = icon, position = position, colorIdx = colorIdx)
+        )
+    }
+
     fun syncFromCloud() {
         viewModelScope.launch(Dispatchers.IO) {
             working.value = "Sincronizando…"
@@ -630,8 +880,34 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
                 if (data == null) {
                     toast.tryEmit("Ainda não há nada na nuvem")
                 } else {
-                    val arr = JSONObject(String(data, Charsets.UTF_8)).optJSONArray("files") ?: JSONArray()
+                    val root = JSONObject(String(data, Charsets.UTF_8))
                     var added = 0
+
+                    val ca = root.optJSONArray("categories")
+                    if (ca != null) {
+                        for (i in 0 until ca.length()) {
+                            val o = ca.getJSONObject(i)
+                            ensureCategory(
+                                o.getString("name"),
+                                o.optString("icon", "folder"),
+                                o.optInt("colorIdx", 0),
+                                o.optInt("position", dao.maxPosition() + 1)
+                            )
+                        }
+                    }
+                    val ga = root.optJSONArray("folders")
+                    if (ga != null) {
+                        for (i in 0 until ga.length()) {
+                            val o = ga.getJSONObject(i)
+                            val catId = ensureCategory(o.getString("category"), "folder", 0, dao.maxPosition() + 1)
+                            val path = jsonStrings(o.optJSONArray("path"))
+                            if (path.isNotEmpty()) {
+                                ensureFolderPath(catId, path, o.optString("icon", "folder"), o.optInt("colorIdx", 0))
+                            }
+                        }
+                    }
+
+                    val arr = root.optJSONArray("files") ?: JSONArray()
                     for (i in 0 until arr.length()) {
                         val o = arr.getJSONObject(i)
                         val id = o.getString("id")
@@ -640,21 +916,9 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
                             if (ex.cloud == 0) dao.updateFile(ex.copy(cloud = 1))
                         } else {
                             val catName = o.optString("category", "").ifBlank { "Importados" }
-                            val cat = dao.categoryByName(catName)
-                            val catId = cat?.id ?: dao.insertCategory(
-                                CategoryEntity(name = catName, icon = "folder", position = dao.maxPosition() + 1)
-                            )
-                            var parent: Long? = null
-                            val fp = o.optJSONArray("folderPath")
-                            if (fp != null) {
-                                for (j in 0 until fp.length()) {
-                                    val nm = fp.getString(j)
-                                    val fo = dao.folderByName(catId, nm, parent)
-                                    parent = fo?.id ?: dao.insertFolder(
-                                        FolderEntity(name = nm, categoryId = catId, parentId = parent)
-                                    )
-                                }
-                            }
+                            val catId = ensureCategory(catName, "folder", 0, dao.maxPosition() + 1)
+                            val path = jsonStrings(o.optJSONArray("folderPath"))
+                            val parent = if (path.isEmpty()) null else ensureFolderPath(catId, path, "folder", 0)
                             dao.insertFile(
                                 FileEntity(
                                     name = o.getString("name"),
@@ -672,7 +936,7 @@ class VaultVM(app: Application) : AndroidViewModel(app) {
                             added++
                         }
                     }
-                    toast.tryEmit(if (added == 0) "Tudo em dia" else "$added arquivo(s) novo(s) da nuvem")
+                    toast.tryEmit(if (added == 0) "Tudo em dia" else added.toString() + " arquivo(s) novo(s) da nuvem")
                 }
             } catch (e: Exception) {
                 e.printStackTrace()

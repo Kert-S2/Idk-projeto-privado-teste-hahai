@@ -100,16 +100,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-fun iconFor(key: String): ImageVector = when (key) {
-    "movie" -> Icons.Default.Movie
-    "work" -> Icons.Default.Work
-    "image" -> Icons.Default.Image
-    "headphones" -> Icons.Default.Headphones
-    "description" -> Icons.Default.Description
-    "bookmark" -> Icons.Default.Bookmark
-    else -> Icons.Default.Folder
-}
-
 fun extIcon(e: String): ImageVector = when (e) {
     "png", "jpg", "jpeg", "webp", "gif" -> Icons.Default.Image
     "mp3", "wav", "m4a", "ogg" -> Icons.Default.MusicNote
@@ -399,23 +389,34 @@ fun ScreenTitle(t: String) {
 }
 
 @Composable
-fun CatCard(env: UiEnv, c: CategoryEntity, count: Int, mod: Modifier, onClick: () -> Unit) {
+fun CatCard(env: UiEnv, c: CategoryEntity, catFiles: List<FileEntity>, mod: Modifier, onClick: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     var dlg by remember { mutableIntStateOf(0) }
     val vm = env.vm
+    val toUpload = catFiles.filter { it.cloud == 0 && !it.isPrivate }
+    val toDownload = catFiles.filter { it.cloud == 2 }
+    val onCloud = catFiles.filter { it.cloud > 0 }
     Column(
         mod.glass(18.dp).clip(RoundedCornerShape(18.dp)).clickable(onClick = onClick).padding(12.dp)
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            BubbleIcon(iconFor(c.icon), 42.dp)
+            BubbleIcon(iconFor(c.icon), 42.dp, c.colorIdx)
             Box {
                 IconButton(onClick = { menu = true }) {
                     Icon(Icons.Default.MoreVert, contentDescription = "Opções", tint = V.NavySoft)
                 }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(
-                        text = { Text("Renomear") },
+                        text = { Text("Editar") },
                         onClick = { menu = false; env.guard(c.isPrivate) { dlg = 1 } }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Mover para cima") },
+                        onClick = { menu = false; vm.moveCategory(c, -1) }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Mover para baixo") },
+                        onClick = { menu = false; vm.moveCategory(c, 1) }
                     )
                     DropdownMenuItem(
                         text = { Text(if (c.isPrivate) "Tornar pública" else "Tornar privada") },
@@ -428,6 +429,24 @@ fun CatCard(env: UiEnv, c: CategoryEntity, count: Int, mod: Modifier, onClick: (
                             }
                         }
                     )
+                    if (env.cloudOn && !c.isPrivate) {
+                        DropdownMenuItem(
+                            text = { Text("Enviar para a nuvem") },
+                            onClick = { menu = false; dlg = 3 }
+                        )
+                    }
+                    if (env.cloudOn && toDownload.isNotEmpty()) {
+                        DropdownMenuItem(
+                            text = { Text("Baixar da nuvem") },
+                            onClick = { menu = false; dlg = 4 }
+                        )
+                    }
+                    if (env.cloudOn && onCloud.isNotEmpty()) {
+                        DropdownMenuItem(
+                            text = { Text("Apagar da nuvem") },
+                            onClick = { menu = false; dlg = 5 }
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("Excluir") },
                         onClick = { menu = false; env.guard(c.isPrivate) { dlg = 2 } }
@@ -451,23 +470,67 @@ fun CatCard(env: UiEnv, c: CategoryEntity, count: Int, mod: Modifier, onClick: (
             }
         }
         Text(
-            if (c.isPrivate && !env.unlocked) "Privada" else "$count arquivos",
+            if (c.isPrivate && !env.unlocked) "Privada" else "${catFiles.size} arquivos",
             color = V.NavySoft,
             fontSize = 12.sp
         )
     }
     if (dlg == 1) {
-        TextDialog("Renomear categoria", c.name, { dlg = 0 }) {
-            vm.renameCategory(c, it)
-            dlg = 0
-        }
+        CustomizeDialog(
+            title = "Editar categoria",
+            initialName = c.name,
+            initialIcon = c.icon,
+            initialColor = c.colorIdx,
+            showPrivate = false,
+            onSave = { name, icon, color, _ ->
+                vm.updateCategory(c, name, icon, color)
+                dlg = 0
+            },
+            onDismiss = { dlg = 0 }
+        )
     }
     if (dlg == 2) {
         AlertDialog(
             onDismissRequest = { dlg = 0 },
             title = { Text("Excluir categoria?") },
-            text = { Text("\"${c.name}\" e todos os arquivos e pastas dentro dela serão apagados.") },
+            text = {
+                Text("\"${c.name}\" e todos os arquivos e pastas dentro dela serão apagados deste aparelho. A cópia na nuvem, se existir, não é apagada.")
+            },
             confirmButton = { TextButton(onClick = { vm.deleteCategory(c); dlg = 0 }) { Text("Excluir") } },
+            dismissButton = { TextButton(onClick = { dlg = 0 }) { Text("Cancelar") } }
+        )
+    }
+    if (dlg == 3) {
+        AlertDialog(
+            onDismissRequest = { dlg = 0 },
+            title = { Text("Enviar para a nuvem?") },
+            text = {
+                Text(
+                    "\"${c.name}\": ${toUpload.size} arquivo(s) novo(s), ${fmtSize(toUpload.sumOf { it.size })}. " +
+                        "As pastas também são salvas. Arquivos privados não são enviados."
+                )
+            },
+            confirmButton = { TextButton(onClick = { vm.uploadCategoryToCloud(c); dlg = 0 }) { Text("Enviar") } },
+            dismissButton = { TextButton(onClick = { dlg = 0 }) { Text("Cancelar") } }
+        )
+    }
+    if (dlg == 4) {
+        AlertDialog(
+            onDismissRequest = { dlg = 0 },
+            title = { Text("Baixar da nuvem?") },
+            text = { Text("${toDownload.size} arquivo(s), ${fmtSize(toDownload.sumOf { it.size })}, serão baixados para este aparelho.") },
+            confirmButton = { TextButton(onClick = { vm.downloadCategory(c); dlg = 0 }) { Text("Baixar") } },
+            dismissButton = { TextButton(onClick = { dlg = 0 }) { Text("Cancelar") } }
+        )
+    }
+    if (dlg == 5) {
+        AlertDialog(
+            onDismissRequest = { dlg = 0 },
+            title = { Text("Apagar da nuvem?") },
+            text = {
+                Text("Os arquivos de \"${c.name}\" serão apagados da nuvem. As cópias neste aparelho continuam. Os que só existem na nuvem somem da biblioteca.")
+            },
+            confirmButton = { TextButton(onClick = { vm.deleteCategoryFromCloud(c); dlg = 0 }) { Text("Apagar") } },
             dismissButton = { TextButton(onClick = { dlg = 0 }) { Text("Cancelar") } }
         )
     }
@@ -478,7 +541,6 @@ fun HomeScreen(env: UiEnv, files: List<FileEntity>, onCat: (CategoryEntity) -> U
     var q by rememberSaveable { mutableStateOf("") }
     var newCat by remember { mutableStateOf(false) }
     val visible = if (env.unlocked) files else files.filter { !env.isPriv(it) }
-    val recent = visible.sortedByDescending { maxOf(it.lastOpened, it.importedAt) }.take(6)
 
     LazyColumn(
         Modifier.fillMaxSize().padding(horizontal = 16.dp),
@@ -518,7 +580,7 @@ fun HomeScreen(env: UiEnv, files: List<FileEntity>, onCat: (CategoryEntity) -> U
                     for (row in env.cats.chunked(2)) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             for (c in row) {
-                                CatCard(env, c, files.count { it.categoryId == c.id }, Modifier.weight(1f)) {
+                                CatCard(env, c, files.filter { it.categoryId == c.id }, Modifier.weight(1f)) {
                                     onCat(c)
                                 }
                             }
@@ -528,18 +590,6 @@ fun HomeScreen(env: UiEnv, files: List<FileEntity>, onCat: (CategoryEntity) -> U
                     GlossButton("Nova categoria", Icons.Default.Add) { newCat = true }
                 }
             }
-            item {
-                Text(
-                    "Acessados recentemente",
-                    color = V.Navy,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(top = 8.dp)
-                )
-            }
-            if (recent.isEmpty()) {
-                item { Text("Abra uma categoria e toque em Importar para começar.", color = V.NavySoft, fontSize = 13.sp) }
-            }
-            items(recent, key = { it.id }) { FileRow(env, it) }
         } else {
             val res = visible.filter { it.name.contains(q, ignoreCase = true) }
             if (res.isEmpty()) {
@@ -551,13 +601,18 @@ fun HomeScreen(env: UiEnv, files: List<FileEntity>, onCat: (CategoryEntity) -> U
     }
 
     if (newCat) {
-        NewCategoryDialog(
-            onCreate = { name, priv ->
+        CustomizeDialog(
+            title = "Nova categoria",
+            initialName = "",
+            initialIcon = "folder",
+            initialColor = 0,
+            showPrivate = true,
+            onSave = { name, icon, color, priv ->
                 newCat = false
                 if (priv) {
-                    env.ensurePin { env.vm.createCategory(name, true) }
+                    env.ensurePin { env.vm.createCategory(name, true, icon, color) }
                 } else {
-                    env.vm.createCategory(name, false)
+                    env.vm.createCategory(name, false, icon, color)
                 }
             },
             onDismiss = { newCat = false }
@@ -704,7 +759,7 @@ fun FolderRow(env: UiEnv, f: FolderEntity, onOpen: (Long?) -> Unit) {
             .clickable { onOpen(f.id) }.padding(10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        BubbleIcon(Icons.Default.Folder, 38.dp)
+        BubbleIcon(iconFor(f.icon), 38.dp, f.colorIdx)
         Spacer(Modifier.width(10.dp))
         Text(f.name, Modifier.weight(1f), color = V.Navy, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Box {
@@ -712,17 +767,25 @@ fun FolderRow(env: UiEnv, f: FolderEntity, onOpen: (Long?) -> Unit) {
                 Icon(Icons.Default.MoreVert, contentDescription = "Opções", tint = V.NavySoft)
             }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                DropdownMenuItem(text = { Text("Renomear") }, onClick = { menu = false; dlg = 1 })
+                DropdownMenuItem(text = { Text("Editar") }, onClick = { menu = false; dlg = 1 })
                 DropdownMenuItem(text = { Text("Excluir") }, onClick = { menu = false; dlg = 2 })
             }
         }
     }
 
     if (dlg == 1) {
-        TextDialog("Renomear pasta", f.name, { dlg = 0 }) {
-            vm.renameFolder(f, it)
-            dlg = 0
-        }
+        CustomizeDialog(
+            title = "Editar pasta",
+            initialName = f.name,
+            initialIcon = f.icon,
+            initialColor = f.colorIdx,
+            showPrivate = false,
+            onSave = { name, icon, color, _ ->
+                vm.updateFolder(f, name, icon, color)
+                dlg = 0
+            },
+            onDismiss = { dlg = 0 }
+        )
     }
     if (dlg == 2) {
         AlertDialog(
@@ -842,10 +905,18 @@ fun Browser(
     }
 
     if (newDlg) {
-        TextDialog("Nova pasta", "", { newDlg = false }) {
-            vm.createFolder(it, catId, folderId)
-            newDlg = false
-        }
+        CustomizeDialog(
+            title = "Nova pasta",
+            initialName = "",
+            initialIcon = "folder",
+            initialColor = 0,
+            showPrivate = false,
+            onSave = { name, icon, color, _ ->
+                vm.createFolder(name, catId, folderId, icon, color)
+                newDlg = false
+            },
+            onDismiss = { newDlg = false }
+        )
     }
 }
 
@@ -868,7 +939,7 @@ fun FoldersTab(env: UiEnv, onOpen: (Long, Long?) -> Unit) {
                     .clickable { onOpen(f.categoryId, f.id) }.padding(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                BubbleIcon(Icons.Default.Folder, 38.dp)
+                BubbleIcon(iconFor(f.icon), 38.dp, f.colorIdx)
                 Spacer(Modifier.width(10.dp))
                 Column {
                     Text(f.name, color = V.Navy)
@@ -992,7 +1063,7 @@ fun SettingsTab(env: UiEnv, files: List<FileEntity>) {
             Text("${files.size} arquivos · ${fmtSize(total)}", color = V.NavySoft)
         }
         SectionCard("Sobre") {
-            Text("VAULT 0.3 · tudo fica salvo só neste aparelho.", color = V.NavySoft)
+            Text("VAULT 0.4 · tudo fica salvo só neste aparelho.", color = V.NavySoft)
         }
         Spacer(Modifier.height(16.dp))
     }

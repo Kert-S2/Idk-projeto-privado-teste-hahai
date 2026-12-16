@@ -23,7 +23,8 @@ data class CategoryEntity(
     val name: String,
     val isPrivate: Boolean = false,
     val icon: String = "folder",
-    val position: Int = 0
+    val position: Int = 0,
+    val colorIdx: Int = 0
 )
 
 @Entity(tableName = "folders")
@@ -31,7 +32,9 @@ data class FolderEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val name: String,
     val categoryId: Long,
-    val parentId: Long?
+    val parentId: Long?,
+    val icon: String = "folder",
+    val colorIdx: Int = 0
 )
 
 @Entity(tableName = "files")
@@ -161,9 +164,17 @@ val MIGRATION_2_3 = object : Migration(2, 3) {
     }
 }
 
+val MIGRATION_3_4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE categories ADD COLUMN colorIdx INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE folders ADD COLUMN icon TEXT NOT NULL DEFAULT 'folder'")
+        db.execSQL("ALTER TABLE folders ADD COLUMN colorIdx INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
 @Database(
     entities = [FileEntity::class, FolderEntity::class, CategoryEntity::class],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class VaultDb : RoomDatabase() {
@@ -179,7 +190,7 @@ abstract class VaultDb : RoomDatabase() {
                     context.applicationContext,
                     VaultDb::class.java,
                     "vault.db"
-                ).addMigrations(MIGRATION_2_3).fallbackToDestructiveMigration().build().also { instance = it }
+                ).addMigrations(MIGRATION_2_3, MIGRATION_3_4).fallbackToDestructiveMigration().build().also { instance = it }
             }
         }
     }

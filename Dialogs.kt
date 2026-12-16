@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -31,7 +32,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -236,25 +239,45 @@ fun CloudDialog(status: String, onConnect: (String, String, String, String) -> U
     var s by remember { mutableStateOf("") }
     var b by remember { mutableStateOf("") }
     var e by remember { mutableStateOf("") }
+    var show by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Conectar nuvem") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = k, onValueChange = { k = it }, singleLine = true, label = { Text("keyID") })
+                OutlinedTextField(
+                    value = k,
+                    onValueChange = { k = it },
+                    singleLine = true,
+                    label = { Text("keyID") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
+                )
                 OutlinedTextField(
                     value = s,
                     onValueChange = { s = it },
                     singleLine = true,
                     label = { Text("applicationKey") },
-                    visualTransformation = PasswordVisualTransformation()
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    visualTransformation = if (show) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        TextButton(onClick = { show = !show }) {
+                            Text(if (show) "Ocultar" else "Mostrar", fontSize = 12.sp)
+                        }
+                    }
                 )
-                OutlinedTextField(value = b, onValueChange = { b = it }, singleLine = true, label = { Text("Nome da bucket") })
+                OutlinedTextField(
+                    value = b,
+                    onValueChange = { b = it },
+                    singleLine = true,
+                    label = { Text("Nome da bucket") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
+                )
                 OutlinedTextField(
                     value = e,
                     onValueChange = { e = it },
                     singleLine = true,
                     label = { Text("Endpoint") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     placeholder = { Text("s3.us-west-004.backblazeb2.com") }
                 )
                 if (status.isNotEmpty()) {

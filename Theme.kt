@@ -43,6 +43,17 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlin.math.sin
 
+val AERO_COLORS: List<Pair<Color, Color>> = listOf(
+    Pair(Color(0xFF7FDBFF), Color(0xFF1E9AE0)),
+    Pair(Color(0xFF9BE89E), Color(0xFF2E9E3E)),
+    Pair(Color(0xFF8FF0E6), Color(0xFF0FA3A3)),
+    Pair(Color(0xFFFFD08A), Color(0xFFF08A1C)),
+    Pair(Color(0xFFFFB3D1), Color(0xFFE0408A)),
+    Pair(Color(0xFFD2B0FF), Color(0xFF7B3FD6)),
+    Pair(Color(0xFFFF9E9E), Color(0xFFD32F2F)),
+    Pair(Color(0xFFD0DCE6), Color(0xFF6F8798))
+)
+
 object V {
     val Navy = Color(0xFF0B3A5B)
     val NavySoft = Color(0xFF3F6C8C)
@@ -88,13 +99,14 @@ fun Modifier.glass(radius: Dp = 18.dp): Modifier {
 }
 
 @Composable
-fun BubbleIcon(icon: ImageVector, dia: Dp = 40.dp) {
+fun BubbleIcon(icon: ImageVector, dia: Dp = 40.dp, colorIdx: Int = 0) {
+    val pal = AERO_COLORS[((colorIdx % AERO_COLORS.size) + AERO_COLORS.size) % AERO_COLORS.size]
     Box(
         Modifier
             .size(dia)
             .shadow(3.dp, CircleShape)
             .clip(CircleShape)
-            .background(Brush.verticalGradient(listOf(Color(0xFF7FDBFF), Color(0xFF1E9AE0))))
+            .background(Brush.verticalGradient(listOf(pal.first, pal.second)))
             .border(1.dp, Color(0xCCFFFFFF), CircleShape)
             .drawWithContent {
                 drawContent()
